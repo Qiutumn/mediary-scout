@@ -1,0 +1,88 @@
+name: Archive default branch with Git history
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch the triggering commit and full history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Package and verify offline checkout
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          work=$(mktemp -d "$RUNNER_TEMP/main-export.XXXXXX")
+          out="$RUNNER_TEMP/main-export"
+          mkdir -p "$out" "$work/verify"
+
+          repo="${GITHUB_REPOSITORY##*/}"
+          branch="$GITHUB_REF_NAME"
+          [[ "$repo" =~ ^[A-Za-z0-9._-]+$ ]]
+          git check-ref-format --branch "$branch" >/dev/null
+
+          # Make a fresh repository to exclude runner configuration, logs,
+          # credentials, and refs unrelated to the default branch.
+          git update-ref refs/heads/dot-archive-snapshot "$GITHUB_SHA"
+          git clone --no-local --single-branch --no-tags --branch dot-archive-snapshot \
+            "$GITHUB_WORKSPACE" "$work/$repo"
+          cd "$work/$repo"
+          git branch -m "$branch"
+          git remote remove origin
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+
+          git ls-files --stage > "$work/index.txt"
+          if grep -q '^160000 ' "$work/index.txt"; then
+            echo "::error::This checkout contains submodules whose separate contents are not included."
+            exit 1
+          fi
+          git lfs ls-files > "$work/lfs.txt"
+          if test -s "$work/lfs.txt"; then
+            echo "::error::This checkout contains Git LFS files that require separate packaging."
+            exit 1
+          fi
+
+          archive="${repo}-${branch//\//-}-${GITHUB_SHA:0:12}.tar.gz"
+          tar -C "$work" -czf "$out/$archive" "$repo"
+          tar -C "$work/verify" -xzf "$out/$archive"
+          cd "$work/verify/$repo"
+          test -d .git
+          test "$(git symbolic-ref --short HEAD)" = "$branch"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain=v1)"
+          test ! -e .git/objects/info/alternates
+          git fsck --full --no-dangling
+          count=$(git rev-list --count HEAD)
+          test "$count" = "$(git -C "$GITHUB_WORKSPACE" rev-list --count HEAD)"
+          git log -1 --format='%h %s'
+
+          {
+            printf 'branch=%s\ncommit=%s\ncommits=%s\n' "$branch" "$GITHUB_SHA" "$count"
+            (cd "$out" && sha256sum "$archive")
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'archive_path=%s\n' "$out/$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified tar.gz directly
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          path: ${{ steps.package.outputs.archive_path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
