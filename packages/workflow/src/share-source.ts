@@ -21,7 +21,7 @@ export function parseSuppliedShare(text: string, password?: string): SuppliedSha
   else if (url.hostname === "pan.quark.cn") provider = "quark";
   else if (["123pan.com", "www.123pan.com", "123pan.cn", "www.123pan.cn", "123684.com", "www.123684.com", "123865.com", "www.123865.com"].includes(url.hostname)) provider = "pan123";
   else if (url.hostname === "cloud.189.cn") provider = "tianyi";
-  else throw new Error("暂不支持该分享域名；支持 115、夸克、123、天翼。光鸭暂无分享转存接口。");
+  else throw new Error("暂不支持该分享域名；支持 115、夸克、123、天翼。此导入入口暂不支持光鸭和 UC。");
   const code = provider === "tianyi"
     ? /^\/t\/([\w-]+)\/?$/.exec(url.pathname)?.[1] ?? (url.pathname === "/web/share" ? url.searchParams.get("code") : null)
     : /^\/s\/([\w-]+)\/?$/.exec(url.pathname)?.[1];

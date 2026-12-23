@@ -1,10 +1,14 @@
 import type { TransferAttempt } from "../domain.js";
-import { parsePan123ShareUrl } from "../pan123-storage-executor.js";
 import type { StorageExecutor } from "../ports.js";
-import { parseQuarkShareUrl } from "../quark-storage-executor.js";
-import { parseTianyiShareUrl } from "../tianyi-storage-executor.js";
 import type { CandidateRegistry } from "./candidate-registry.js";
-import { deadLinkKey, deadLinkReason, UNRESOLVED_MAGNET_DEAD_LINK_TTL_MS, type DeadLinkStore } from "./dead-links.js";
+import {
+  deadLinkKey,
+  deadLinkReason,
+  GUANGYA_DEAD_LINK_TTL_MS,
+  UNRESOLVED_MAGNET_DEAD_LINK_TTL_MS,
+  type DeadLinkStore,
+} from "./dead-links.js";
+import { brandOfUrl } from "./resource-link.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
 
 /**
@@ -15,7 +19,6 @@ import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-11
  */
 const VIDEO_EXTENSIONS = /\.(mkv|mp4|avi|ts|m2ts|mov|flv|wmv)$/i;
 const SUBTITLE_EXTENSIONS = /\.(srt|ass|ssa|sub|idx|vtt|sup|smi)$/i;
-const PAN115_SHARE_URL = /^https?:\/\/(115\.com|115cdn\.com|anxia\.com)\/s\//i;
 
 export interface RealStorageV2Options {
   executor: StorageExecutor;
@@ -46,7 +49,7 @@ export class RealStorageV2 implements StorageV2 {
   }
 
   /** Classify a candidate's link from its recorded payload url: a fail-loud
-   *  转存分享 (115/夸克/天翼/123 — a dead share errors back immediately) vs a
+   *  转存分享 (115/夸克/天翼/123/光鸭 — a dead share errors back immediately) vs a
    *  magnet (silent — success only via the landing point) vs unknown.
    *  transferUntilLanded iterates ONLY "share" candidates (its loop is sound only
    *  when death is loud). Brand share shapes are delegated to each brand's OWN
@@ -54,15 +57,9 @@ export class RealStorageV2 implements StorageV2 {
    *  never drift from what actually transfers (no second domain list). */
   candidateLinkKind(candidateId: string): "share" | "magnet" | "unknown" {
     const url = String(this.registry.get(candidateId)?.providerPayload?.["url"] ?? "");
-    if (
-      PAN115_SHARE_URL.test(url) ||
-      parseQuarkShareUrl(url) !== null ||
-      parseTianyiShareUrl(url) !== null ||
-      parsePan123ShareUrl(url) !== null
-    ) {
-      return "share";
-    }
-    if (/^magnet:/i.test(url)) return "magnet";
+    const brand = brandOfUrl(url);
+    if (brand === "magnet") return "magnet";
+    if (brand !== null) return "share";
     return "unknown";
   }
 
@@ -86,7 +83,12 @@ export class RealStorageV2 implements StorageV2 {
     // An unresolvable magnet (115 showed the infohash as the name → no metadata, a
     // fake/dead torrent) gets a much longer soft TTL so we don't re-transfer junk.
     const permanent = identity.kind === "pan115";
-    const ttlMs = !permanent && /name == infohash/.test(reason) ? UNRESOLVED_MAGNET_DEAD_LINK_TTL_MS : undefined;
+    const ttlMs =
+      identity.kind === "guangya"
+        ? GUANGYA_DEAD_LINK_TTL_MS
+        : !permanent && /name == infohash/.test(reason)
+          ? UNRESOLVED_MAGNET_DEAD_LINK_TTL_MS
+          : undefined;
     await this.deadLinkStore.recordDeadLink({
       key: identity.key,
       kind: identity.kind,
@@ -130,37 +132,11 @@ export class RealStorageV2 implements StorageV2 {
     };
   }
 
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    intoDirectoryId: string;
-  }): Promise<TransferAttemptResult> {
-    if (!this.executor.transferSubtitleUrl) {
-      throw new Error("REAL_STORAGE_NO_SUBTITLE_SUPPORT: this storage brand has no transferSubtitleUrl");
-    }
-    const attempt = await this.executor.transferSubtitleUrl({
-      url: input.url,
-      filename: input.filename,
-      directoryId: input.intoDirectoryId,
-      // Run identity comes from THIS adapter instance — StorageV2 callers can't
-      // (and shouldn't) override it, so the input carries no workflowRunId.
-      workflowRunId: this.workflowRunId,
+  async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
+    const tree = await this.executor.listTree({
+      directoryId: input.directoryId,
+      ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
     });
-    // Deliberately NOT recorded into recordedAttempts: those are the video-candidate
-    // transfer trace, and validateWorkflowRunSnapshot requires every persisted
-    // transferAttempt.candidateId to belong to a resource snapshot. A subtitle
-    // attempt's synthetic `subtitle:<filename>` candidateId has no snapshot, so
-    // persisting it would abort the whole run's snapshot save AFTER the video already
-    // landed. Subtitles are a soft side-channel — kept out of the video trace.
-    return {
-      status: attempt.status === "succeeded" ? "succeeded" : "failed",
-      materializedFileIds: attempt.materializedFileIds,
-      ...(attempt.providerMessage ? { providerMessage: attempt.providerMessage } : {}),
-    };
-  }
-
-  async listTree(input: { directoryId: string }): Promise<SimTreeFile[]> {
-    const tree = await this.executor.listTree({ directoryId: input.directoryId });
     return tree.map((file) => ({
       id: file.providerFileId,
       path: file.path,
@@ -170,8 +146,11 @@ export class RealStorageV2 implements StorageV2 {
     }));
   }
 
-  async listSubdirectories(input: { directoryId: string }): Promise<Array<{ id: string; path: string }>> {
-    return this.executor.listSubdirectories({ directoryId: input.directoryId });
+  async listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>> {
+    return this.executor.listSubdirectories({
+      directoryId: input.directoryId,
+      ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
+    });
   }
 
   async moveFiles(input: { fileIds: string[]; targetDirectoryId: string }): Promise<{ moved: string[] }> {

@@ -1,12 +1,21 @@
 import {
+  buildEmbyItemId,
   createTmdbMetadataProvider,
+  episodePartsFromCode,
+  formatPlaybackProgressLabel,
+  getStorageBrand,
   getTrackedSeasonStatusView,
+  isDirectRedirectProvider,
   isMovieUnreleased,
+  isRegisteredStorageProvider,
+  isUserVisibleWorkflowKind,
   prepareSeriesTarget,
   queueSeriesInitialization,
   queueTrackingInitialization,
+  type EpisodeCopyFileStatus,
   type EpisodeStatusCell,
   type MediaTitle,
+  type PlaybackProgress,
   type PreparedSeriesTarget,
 } from "@media-track/workflow";
 import { findDemoCandidateByTmdbId } from "./demo-candidates";
@@ -18,9 +27,11 @@ import {
   type LibraryWallStateValue,
   type TitleAggregateState,
 } from "./title-aggregate";
+import { createTtlMemo } from "./series-target-memo";
 import { InMemoryJsonCache, PostgresMediaSearchCache, type DurableJsonCache } from "./tmdb-cache";
 import {
   ensureDemoSeeded,
+  frozenDriveMessage,
   getAccountScopedSettings,
   getActiveWorkspaceScope,
   getCurrentAccountId,
@@ -29,8 +40,24 @@ import {
   movieTargetFromTmdbId,
   postgresConnectionString,
   queueCandidateTracking,
+  resolveQueueStorage,
   type CandidateTrackingRequestResult,
 } from "./workflow-runtime";
+
+export interface EpisodeDriveBadge {
+  storageId: string;
+  label: string;
+  sizeBytes: number | null;
+  quality: string | null;
+  fileStatus?: EpisodeCopyFileStatus;
+}
+
+export interface TitleHubEpisode extends EpisodeStatusCell {
+  driveBadges?: EpisodeDriveBadge[];
+  embyItemId?: string;
+  allMissingOnDrive?: boolean;
+  progressLabel?: string;
+}
 
 export interface TitleHubSeason {
   seasonNumber: number;
@@ -42,13 +69,14 @@ export interface TitleHubSeason {
   obtainedCount: number;
   missingAiredCount: number;
   trackedSeasonId: string | null;
-  episodes: EpisodeStatusCell[];
+  episodes: TitleHubEpisode[];
 }
 
 export type { TitleAggregateState };
 
 export interface TitleHubView {
   kind: "tv";
+  mediaType?: "tv" | "anime";
   tmdbId: number;
   title: string;
   originalTitle: string;
@@ -80,14 +108,24 @@ export interface MovieHubView {
   /** acquired=已入库, reserved=未上映已预定, acquiring=获取中, missing=已上映未获取, untracked=未追踪. */
   state: "acquired" | "reserved" | "acquiring" | "missing" | "untracked";
   acquiring: boolean;
+  /** The film's file is in the library. Not the same as state "acquired": while a run
+   *  of the film is queued or running (a user's replace request keeps the old file)
+   *  the state reads 获取中. */
+  obtained: boolean;
+  /** Connected drives holding a copy of this movie (populated when obtained). */
+  driveBadges?: EpisodeDriveBadge[];
+  embyItemId?: string;
+  allMissingOnDrive?: boolean;
+  progressLabel?: string;
 }
 
 export type DetailView = TitleHubView | MovieHubView;
 
 const SERIES_TARGET_TTL_MS = 6 * 60 * 60 * 1000;
-// L1: per-process in-memory cache (fast, but resets on every restart — which is
-// why a cold detail-page load paid a live TMDB round-trip every dev restart).
-const seriesTargetCache = new Map<number, { value: PreparedSeriesTarget; expiresAt: number }>();
+/** A miss (unknown id, or TMDB timed out) must not be retried on the refresh
+ *  that follows the load which just learned it. Short on purpose: a real
+ *  outage should not hide season metadata for the success TTL. */
+const SERIES_TARGET_MISS_TTL_MS = 60_000;
 // L2: durable Postgres cache, so the season list + artwork survive restarts and
 // the page renders from the DB instead of re-hitting TMDB on every cold load.
 let durableTargetCache: DurableJsonCache | null = null;
@@ -104,36 +142,58 @@ function getDurableTargetCache(): DurableJsonCache {
   return durableTargetCache;
 }
 
+/** Live TMDB read, then a best-effort durable write. A write failure is logged
+ *  and the prepared target is still returned, so the in-process memo can keep it. */
+export async function loadSeriesTargetWithCache(
+  tmdbId: number,
+  durable: DurableJsonCache,
+  fetchTarget: (tmdbId: number) => Promise<PreparedSeriesTarget | null>,
+): Promise<PreparedSeriesTarget | null> {
+  const fromDb = await durable.getJson<PreparedSeriesTarget>(`series-target:${tmdbId}`);
+  if (fromDb) return fromDb;
+  let value: PreparedSeriesTarget | null;
+  try {
+    value = await fetchTarget(tmdbId);
+  } catch {
+    return null;
+  }
+  try {
+    await durable.setJson(`series-target:${tmdbId}`, value, SERIES_TARGET_TTL_MS);
+  } catch (error) {
+    console.error(
+      `[media-track] series-target cache write failed for ${tmdbId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return value;
+}
+
+async function loadSeriesTarget(tmdbId: number): Promise<PreparedSeriesTarget | null> {
+  return loadSeriesTargetWithCache(tmdbId, getDurableTargetCache(), async (id) =>
+    prepareSeriesTarget({
+      tmdbId: id,
+      qualityPreference: "4K",
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+    }),
+  );
+}
+
+const seriesTargetMemo = createTtlMemo<PreparedSeriesTarget>({
+  successTtlMs: SERIES_TARGET_TTL_MS,
+  failureTtlMs: SERIES_TARGET_MISS_TTL_MS,
+  load: loadSeriesTarget,
+});
+
 /**
  * Season metadata + artwork for a title, independent of tracking state.
- * Live TMDB when configured (cached 6h per title), demo candidates otherwise,
- * null when the title is unknown to both.
+ * Live TMDB when configured (cached 6h per title). A miss is remembered for a
+ * minute so refresh does not wait on it again. A refetch that fails keeps the
+ * last successful payload instead of blanking the season list. A durable-cache
+ * write failure does not discard a live result. Demo candidates otherwise;
+ * null when the title was never known.
  */
 async function seriesTargetFor(tmdbId: number): Promise<PreparedSeriesTarget | null> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
-    const cached = seriesTargetCache.get(tmdbId);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.value;
-    }
-    const durable = getDurableTargetCache();
-    const fromDb = await durable.getJson<PreparedSeriesTarget>(`series-target:${tmdbId}`);
-    if (fromDb) {
-      // DB hit — warm L1 and skip the TMDB round-trip (this is the cold-load fix).
-      seriesTargetCache.set(tmdbId, { value: fromDb, expiresAt: Date.now() + SERIES_TARGET_TTL_MS });
-      return fromDb;
-    }
-    try {
-      const value = await prepareSeriesTarget({
-        tmdbId,
-        qualityPreference: process.env.MEDIA_TRACK_DEFAULT_QUALITY ?? "4K",
-        metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
-      });
-      seriesTargetCache.set(tmdbId, { value, expiresAt: Date.now() + SERIES_TARGET_TTL_MS });
-      await durable.setJson(`series-target:${tmdbId}`, value, SERIES_TARGET_TTL_MS);
-      return value;
-    } catch {
-      return seriesTargetCache.get(tmdbId)?.value ?? null;
-    }
+    return seriesTargetMemo(tmdbId);
   }
 
   const candidate = findDemoCandidateByTmdbId(tmdbId);
@@ -162,11 +222,26 @@ async function seriesTargetFor(tmdbId: number): Promise<PreparedSeriesTarget | n
       totalEpisodes: season.episodeCount,
       latestAiredEpisode: season.latestAiredEpisode,
     })),
-    keyword: `${candidate.title} ${process.env.MEDIA_TRACK_DEFAULT_QUALITY ?? "4K"}`.trim(),
+    keyword: candidate.title.trim(),
   };
 }
 
-export async function getTitleHubView(tmdbId: number, storageId?: string): Promise<TitleHubView | null> {
+function driveBadgeLabel(provider: string | undefined, fallbackLabel?: string | null): string {
+  if (fallbackLabel && fallbackLabel.trim().length > 0) {
+    return fallbackLabel.trim();
+  }
+  if (provider && isRegisteredStorageProvider(provider)) {
+    return getStorageBrand(provider).label.replace(/\s*网盘$/, "");
+  }
+  return provider ?? "网盘";
+}
+
+export async function getTitleHubView(
+  tmdbId: number,
+  storageId?: string,
+  options?: { allowProxyStreams?: boolean },
+): Promise<TitleHubView | null> {
+  const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
@@ -179,7 +254,27 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
     return null;
   }
 
+  const storages = await repository.listConnectedStorages(scope.accountId);
+  const storageMetaById = new Map(
+    storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
+  );
+  const isStoragePlayable = (id: string): boolean => {
+    const metaInfo = storageMetaById.get(id);
+    if (!metaInfo) return false;
+    return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
+  };
+
   const dbTitle = trackedStates[0]?.title;
+  const resolvedMediaType: "tv" | "anime" = dbTitle?.type === "anime" ? "anime" : "tv";
+  const progressRows: PlaybackProgress[] = repository.listPlaybackProgress
+    ? await repository.listPlaybackProgress(scope.accountId, { tmdbId, mediaType: resolvedMediaType })
+    : [];
+  const progressBySeasonEp = new Map<string, PlaybackProgress>();
+  for (const row of progressRows) {
+    if (row.tmdbId === tmdbId && row.mediaType === resolvedMediaType) {
+      progressBySeasonEp.set(`${row.seasonNumber}::${row.episodeNumber}`, row);
+    }
+  }
   const meta = {
     title: dbTitle?.title ?? target?.title.title ?? `TMDB ${tmdbId}`,
     originalTitle: dbTitle?.originalTitle ?? target?.title.originalTitle ?? "",
@@ -189,7 +284,20 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
     backdropPath: dbTitle?.backdropPath ?? target?.title.backdropPath ?? null,
   };
 
-  const trackedBySeason = new Map(trackedStates.map((state) => [state.season.seasonNumber, state]));
+  // Deduplicate tracked states by seasonNumber: when multiple drives track the same
+  // season, getTrackedSeasonStatusView with scope.connectedStorageId === null merges
+  // their obtained episodes across drives via obtainedEpisodesForSeason.
+  const trackedBySeason = new Map<number, (typeof trackedStates)[number]>();
+  const statesBySeason = new Map<number, typeof trackedStates>();
+  for (const state of trackedStates) {
+    const list = statesBySeason.get(state.season.seasonNumber) ?? [];
+    list.push(state);
+    statesBySeason.set(state.season.seasonNumber, list);
+    const prev = trackedBySeason.get(state.season.seasonNumber);
+    if (!prev || state.season.latestAiredEpisode > prev.season.latestAiredEpisode) {
+      trackedBySeason.set(state.season.seasonNumber, state);
+    }
+  }
   const seasonNumbers = [
     ...new Set([
       ...(target?.seasons.map((season) => season.seasonNumber) ?? []),
@@ -202,24 +310,92 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
     const tracked = trackedBySeason.get(seasonNumber);
     const targetSeason = target?.seasons.find((season) => season.seasonNumber === seasonNumber);
     if (tracked) {
-      // Scope to THIS workspace's drive: the same season can be tracked on
-      // several drives (醒来 on 123 21/22 and on 115 0/22), and an unscoped
-      // lookup returned the other drive's episodes on the detail page.
+      const seasonGroup = statesBySeason.get(seasonNumber) ?? [tracked];
       const view = await getTrackedSeasonStatusView({
         repository,
         trackedSeasonId: tracked.season.id,
         scope,
       });
+      const episodesWithBadges: TitleHubEpisode[] = (view?.episodes ?? []).map((ep) => {
+        const rawDrives = ep.drives ?? [];
+        const driveBadges: EpisodeDriveBadge[] = rawDrives.map((d) => {
+          const metaInfo = storageMetaById.get(d.storageId);
+          return {
+            storageId: d.storageId,
+            label: driveBadgeLabel(metaInfo?.provider, metaInfo?.label),
+            sizeBytes: d.sizeBytes,
+            quality: d.quality,
+            ...(d.fileStatus ? { fileStatus: d.fileStatus } : {}),
+          };
+        });
+        const allMissingOnDrive =
+          ep.obtained &&
+          driveBadges.length > 0 &&
+          driveBadges.every((d) => d.fileStatus === "missing_on_drive");
+        const hasUsableFile =
+          rawDrives.some(
+            (d) =>
+              d.fileStatus !== "missing_on_drive" &&
+              d.fileIds.some((id) => Boolean(id)) &&
+              storageMetaById.has(d.storageId),
+          ) ||
+          (rawDrives.length === 0 && ep.verifiedFileCount > 0 && storageMetaById.size > 0);
+        const hasDirectPlayableFile =
+          rawDrives.some(
+            (d) =>
+              d.fileStatus !== "missing_on_drive" &&
+              d.fileIds.some((id) => Boolean(id)) &&
+              isStoragePlayable(d.storageId),
+          ) ||
+          (rawDrives.length === 0 &&
+            ep.verifiedFileCount > 0 &&
+            seasonGroup.some((s) =>
+              Boolean(s.connectedStorageId && isStoragePlayable(s.connectedStorageId)),
+            ));
+        let episodeNumber = 0;
+        try {
+          episodeNumber = episodePartsFromCode(ep.episodeCode).episodeNumber;
+        } catch {
+          episodeNumber = 0;
+        }
+        const progressLabel =
+          episodeNumber > 0
+            ? formatPlaybackProgressLabel(progressBySeasonEp.get(`${seasonNumber}::${episodeNumber}`))
+            : null;
+        const embyItemId =
+          ep.obtained && !allMissingOnDrive && hasUsableFile && hasDirectPlayableFile && episodeNumber > 0
+            ? buildEmbyItemId({
+                kind: "episode",
+                mediaType: resolvedMediaType,
+                tmdbId,
+                seasonNumber,
+                episodeNumber,
+              })
+            : undefined;
+        return {
+          ...ep,
+          ...(driveBadges.length > 0 ? { driveBadges } : {}),
+          ...(embyItemId ? { embyItemId } : {}),
+          ...(allMissingOnDrive ? { allMissingOnDrive: true } : {}),
+          ...(progressLabel ? { progressLabel } : {}),
+        };
+      });
+      const totalEpisodes = tracked.season.totalEpisodes;
+      const latestAiredEpisode = tracked.season.latestAiredEpisode;
+      const airedCount = Math.min(latestAiredEpisode, totalEpisodes);
+      const obtainedCount = view?.obtainedCount ?? 0;
+      const allAiredObtained = totalEpisodes > 0 && latestAiredEpisode >= totalEpisodes && obtainedCount >= airedCount;
+      const allCompleted = seasonGroup.every((s) => s.season.status === "completed");
       seasons.push({
         seasonNumber,
-        totalEpisodes: tracked.season.totalEpisodes,
-        latestAiredEpisode: tracked.season.latestAiredEpisode,
+        totalEpisodes,
+        latestAiredEpisode,
         tracked: true,
-        status: tracked.season.status === "completed" ? "completed" : "active",
-        obtainedCount: view?.obtainedCount ?? 0,
+        status: allCompleted || allAiredObtained ? "completed" : "active",
+        obtainedCount,
         missingAiredCount: view?.missingAiredCount ?? 0,
         trackedSeasonId: tracked.season.id,
-        episodes: view?.episodes ?? [],
+        episodes: episodesWithBadges,
       });
     } else if (targetSeason) {
       seasons.push({
@@ -243,11 +419,12 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
   const airing = aggregateAiring(seasons);
 
   const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
-    (snapshot) => snapshot.title.tmdbId === tmdbId,
+    (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
   );
 
   return {
     kind: "tv",
+    ...(resolvedMediaType === "anime" ? { mediaType: "anime" as const } : {}),
     tmdbId,
     ...meta,
     aggregate,
@@ -269,7 +446,9 @@ export async function getDetailView(
   tmdbId: number,
   storageId?: string,
   typeHint?: "movie" | "tv" | "anime",
+  options?: { allowProxyStreams?: boolean },
 ): Promise<DetailView | null> {
+  const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
@@ -278,15 +457,107 @@ export async function getDetailView(
   const trackedForTitle = (await repository.listTrackedSeasonStates(scope)).filter(
     (state) => state.title.tmdbId === tmdbId,
   );
-  const movieState = trackedForTitle.find((state) => state.title.type === "movie");
-  if (movieState) {
+  const movieStates = trackedForTitle.filter((state) => state.title.type === "movie");
+  if (movieStates.length > 0) {
+    const movieState = movieStates[0]!;
     const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
-      (snapshot) => snapshot.title.tmdbId === tmdbId,
+      (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
     );
-    const obtained = movieState.episodes.some((episode) => episode.obtained);
+    let obtained = movieStates.some((s) => s.episodes.some((episode) => episode.obtained));
+    const driveBadges: EpisodeDriveBadge[] = [];
+    let hasUsableMovieFile = false;
+    let hasDirectPlayableMovieFile = false;
+    const storages = await repository.listConnectedStorages(scope.accountId);
+    const storageMetaById = new Map(
+      storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
+    );
+    const isStoragePlayable = (id: string): boolean => {
+      const metaInfo = storageMetaById.get(id);
+      if (!metaInfo) return false;
+      return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
+    };
+    if (repository.obtainedEpisodesForSeason) {
+      const union = await repository.obtainedEpisodesForSeason(movieState.season.id, scope.accountId);
+      if (scope.connectedStorageId === null && union.some((c) => c.obtained)) {
+        obtained = true;
+      }
+      for (const row of union) {
+        if (!row.obtained) continue;
+        for (const d of row.drives) {
+          if (scope.connectedStorageId !== null && d.storageId !== scope.connectedStorageId) continue;
+          if (
+            d.fileStatus !== "missing_on_drive" &&
+            d.fileIds.some((id) => Boolean(id)) &&
+            storageMetaById.has(d.storageId)
+          ) {
+            hasUsableMovieFile = true;
+            if (isStoragePlayable(d.storageId)) {
+              hasDirectPlayableMovieFile = true;
+            }
+          }
+          if (driveBadges.some((b) => b.storageId === d.storageId)) continue;
+          const metaInfo = storageMetaById.get(d.storageId);
+          driveBadges.push({
+            storageId: d.storageId,
+            label: driveBadgeLabel(metaInfo?.provider, metaInfo?.label),
+            sizeBytes: d.sizeBytes,
+            quality: d.quality,
+            ...(d.fileStatus ? { fileStatus: d.fileStatus } : {}),
+          });
+        }
+      }
+    }
+    const tombstonedStorages = new Set(
+      driveBadges.filter((b) => b.fileStatus === "missing_on_drive").map((b) => b.storageId),
+    );
+    if (!hasUsableMovieFile) {
+      hasUsableMovieFile = movieStates.some(
+        (s) =>
+          Boolean(
+            s.connectedStorageId &&
+              storageMetaById.has(s.connectedStorageId) &&
+              !tombstonedStorages.has(s.connectedStorageId),
+          ) &&
+          s.episodes.some((ep) => ep.obtained && ep.verifiedFileIds.some((id) => Boolean(id))),
+      );
+    }
+    if (!hasDirectPlayableMovieFile) {
+      hasDirectPlayableMovieFile = movieStates.some(
+        (s) =>
+          Boolean(
+            s.connectedStorageId &&
+              isStoragePlayable(s.connectedStorageId) &&
+              !tombstonedStorages.has(s.connectedStorageId),
+          ) &&
+          s.episodes.some((ep) => ep.obtained && ep.verifiedFileIds.some((id) => Boolean(id))),
+      );
+    }
+    const allMissingOnDrive =
+      obtained &&
+      !hasUsableMovieFile &&
+      driveBadges.length > 0 &&
+      driveBadges.every((d) => d.fileStatus === "missing_on_drive");
+    const movieProgress = repository.getPlaybackProgress
+      ? await repository.getPlaybackProgress({
+          accountId: scope.accountId,
+          tmdbId,
+          mediaType: "movie",
+          seasonNumber: 1,
+          episodeNumber: 1,
+        })
+      : null;
+    const progressLabel = formatPlaybackProgressLabel(movieProgress);
+    const embyItemId =
+      obtained && !allMissingOnDrive && hasUsableMovieFile && hasDirectPlayableMovieFile
+        ? buildEmbyItemId({ kind: "movie", tmdbId })
+        : undefined;
     const reserved = isMovieUnreleased(movieState.title.releaseDate, now);
     const state = acquiring ? "acquiring" : reserved ? "reserved" : obtained ? "acquired" : "missing";
-    return movieHubViewFromTitle(movieState.title, state, acquiring);
+    return movieHubViewFromTitle(movieState.title, state, acquiring, obtained, driveBadges, {
+      ...(embyItemId ? { embyItemId } : {}),
+      ...(allMissingOnDrive ? { allMissingOnDrive: true } : {}),
+      ...(progressLabel ? { progressLabel } : {}),
+    });
   }
 
   // Untracked title: TMDB's movie/tv id namespaces collide (movie 278 ≠ tv 278).
@@ -299,7 +570,7 @@ export async function getDetailView(
       return null;
     }
     // Untracked stays untracked even if unreleased — `reserved` means tracked + waiting.
-    return movieHubViewFromTitle(movieTarget.title, "untracked", false);
+    return movieHubViewFromTitle(movieTarget.title, "untracked", false, false);
   };
 
   if (typeHint === "movie") {
@@ -310,7 +581,7 @@ export async function getDetailView(
   }
 
   // Season-shaped (tv/anime) hub — same drive scope. Covers tracked tv + TMDB tv target.
-  const tv = await getTitleHubView(tmdbId, storageId);
+  const tv = await getTitleHubView(tmdbId, storageId, { allowProxyStreams });
   if (tv) {
     return tv;
   }
@@ -323,6 +594,13 @@ function movieHubViewFromTitle(
   title: MediaTitle,
   state: MovieHubView["state"],
   acquiring: boolean,
+  obtained: boolean,
+  driveBadges?: EpisodeDriveBadge[],
+  playback?: {
+    embyItemId?: string;
+    allMissingOnDrive?: boolean;
+    progressLabel?: string;
+  },
 ): MovieHubView {
   return {
     kind: "movie",
@@ -336,6 +614,11 @@ function movieHubViewFromTitle(
     releaseDate: title.releaseDate ?? null,
     state,
     acquiring,
+    obtained,
+    ...(driveBadges && driveBadges.length > 0 ? { driveBadges } : {}),
+    ...(playback?.embyItemId ? { embyItemId: playback.embyItemId } : {}),
+    ...(playback?.allMissingOnDrive ? { allMissingOnDrive: true } : {}),
+    ...(playback?.progressLabel ? { progressLabel: playback.progressLabel } : {}),
   };
 }
 
@@ -380,13 +663,20 @@ export async function queueRemainingSeasons(
       trackedSeasonId: `tmdb_tv_${tmdbId}_s${target.seasons[0]?.seasonNumber ?? 1}`,
     };
   }
+  const queueWorkspace = await resolveQueueStorage(scope.accountId, scope.connectedStorageId);
+  if (queueWorkspace.unknown) {
+    return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
+  }
+  if (queueWorkspace.frozen) {
+    return { status: "unsupported", message: frozenDriveMessage(queueWorkspace.provider, "获取") };
+  }
   const request = await queueSeriesInitialization({
     title: target.title,
     seasons: remaining,
     keyword: target.keyword,
     repository,
     accountId: scope.accountId,
-    connectedStorageId: scope.connectedStorageId,
+    connectedStorageId: queueWorkspace.id,
   });
   return {
     status: request.status === "queued" ? "queued" : request.status,
@@ -452,11 +742,34 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
     let aired = 0;
     let total = 0;
     let anyActive = false;
+    // Group by seasonNumber so a season split across multiple drives is counted once,
+    // with its obtained episodes unioned across drives.
+    const bySeasonNum = new Map<number, typeof titleStates>();
     for (const state of titleStates) {
-      aired += Math.min(state.season.latestAiredEpisode, state.season.totalEpisodes);
-      total += state.season.totalEpisodes;
-      obtained += state.episodes.filter((episode) => episode.obtained).length;
-      if (state.season.status === "active") {
+      const list = bySeasonNum.get(state.season.seasonNumber) ?? [];
+      list.push(state);
+      bySeasonNum.set(state.season.seasonNumber, list);
+    }
+    for (const seasonStates of bySeasonNum.values()) {
+      const primary = seasonStates.reduce((best, cur) =>
+        cur.season.latestAiredEpisode > best.season.latestAiredEpisode ? cur : best,
+      );
+      const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
+      aired += seasonAired;
+      total += primary.season.totalEpisodes;
+      const obtainedCodes = new Set<string>();
+      for (const s of seasonStates) {
+        for (const ep of s.episodes) {
+          if (ep.obtained) obtainedCodes.add(ep.episodeCode);
+        }
+      }
+      const seasonObtained = obtainedCodes.size;
+      obtained += seasonObtained;
+      const allAiredObtained =
+        primary.season.totalEpisodes > 0 &&
+        primary.season.latestAiredEpisode >= primary.season.totalEpisodes &&
+        seasonObtained >= seasonAired;
+      if (!allAiredObtained && seasonStates.some((s) => s.season.status === "active")) {
         anyActive = true;
       }
     }
@@ -469,7 +782,7 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
       year: title.year,
       type: title.type,
       posterPath,
-      seasonCount: titleStates.length,
+      seasonCount: bySeasonNum.size,
       obtainedEpisodes: obtained,
       totalAiredEpisodes: aired,
       totalEpisodes: total,
@@ -492,12 +805,17 @@ export interface InProgressTitle {
 /**
  * Titles with an acquisition run still queued/running — they surface in the
  * library as non-clickable "获取中" poster placeholders until the run finishes
- * and the title materializes as a real card.
+ * and the title materializes as a real card. A replace_request run is not one:
+ * its title is already in the library, and those runs queue last and pile up
+ * after each sweep — the card must still open the page, where the user edits or
+ * withdraws the message (design §1 G2).
  */
 export async function getInProgressTitles(storageId?: string): Promise<InProgressTitle[]> {
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
-  const active = await repository.listActiveWorkflowRuns(scope);
+  const active = (await repository.listActiveWorkflowRuns(scope)).filter(
+    (snapshot) => snapshot.workflowRun.kind !== "replace_request" && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
+  );
   const byTmdb = new Map<number, InProgressTitle>();
   for (const snapshot of active) {
     const title = snapshot.title;

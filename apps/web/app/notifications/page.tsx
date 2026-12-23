@@ -12,15 +12,18 @@ import {
   Film,
   Layers,
   PartyPopper,
+  Repeat,
   RotateCcw,
   TriangleAlert,
   XCircle,
 } from "lucide-react";
 import type { NotificationEvent, NotificationReportStatus } from "@media-track/workflow";
-import { landedSize } from "@media-track/workflow";
+import { getStorageBrand, isRegisteredStorageProvider, landedSize } from "@media-track/workflow";
 import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
 import { DemoSessionNotifications } from "../../components/demo-session-notifications";
 import { AppSidebar } from "../../components/app-sidebar";
+import { GitHubNameplate } from "../../components/github-nameplate";
+import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import {
   ensureDemoSeeded,
   getCurrentAccountId,
@@ -32,9 +35,6 @@ import {
 // The kind only drives the leading ICON now — its textual label used to render
 // as a second badge next to the status pill ("开始追踪" beside "已完结"), which
 // was redundant. The status pill is the single source of truth for state.
-// TMDB's own CDN — same source the push notification uses; w154 is a crisp
-// thumbnail for the feed card without shipping a self-hosted image.
-const TMDB_FEED_POSTER = "https://image.tmdb.org/t/p/w154";
 
 const kindIcon: Record<string, { tone: string; icon: typeof Bell }> = {
   series_initialized: { tone: "green", icon: Layers },
@@ -45,6 +45,7 @@ const kindIcon: Record<string, { tone: string; icon: typeof Bell }> = {
   already_current: { tone: "muted", icon: CheckCircle2 },
   no_coverage: { tone: "amber", icon: CircleSlash },
   transfer_failed: { tone: "amber", icon: XCircle },
+  replacement_done: { tone: "indigo", icon: Repeat },
   foreign_work_detected: { tone: "amber", icon: Film },
 };
 
@@ -56,6 +57,7 @@ const statusMeta: Record<NotificationReportStatus, { label: string; tone: string
   no_coverage: { label: "暂无资源", tone: "amber", icon: CircleSlash },
   failed: { label: "获取失败", tone: "amber", icon: XCircle },
   retrying: { label: "重试中", tone: "indigo", icon: RotateCcw },
+  replaced: { label: "已换源", tone: "green", icon: Repeat },
 };
 
 // `searchParams` (the active drive `?w`) is a dynamic input + a DB read; reading it
@@ -100,6 +102,7 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
         <Suspense fallback={<FeedSkeleton />}>
           <NotificationFeed connectedStorageId={workspace.connectedStorageId} />
         </Suspense>
+        <GitHubNameplate />
       </main>
     </div>
   );
@@ -124,6 +127,15 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
   // poster from the still-tracked title (by tmdbId, then name) so cards show a
   // real poster instead of nothing.
   const trackedStates = await repository.listTrackedSeasonStates({ accountId, connectedStorageId });
+  const storages = await repository.listConnectedStorages(accountId);
+  const driveLabelById = new Map<string, string>();
+  for (const s of storages) {
+    const nickname = s.label?.trim();
+    const brandName = isRegisteredStorageProvider(s.provider)
+      ? getStorageBrand(s.provider).label.replace(/\s*(?:网盘|云盘)$/, "")
+      : s.provider;
+    driveLabelById.set(s.id, nickname || brandName);
+  }
   const posterByTmdb = new Map<number, string>();
   const posterByName = new Map<string, string>();
   for (const state of trackedStates) {
@@ -168,6 +180,11 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
                   fallbackPoster={
                     block.notification.report ? fallbackPoster(block.notification.report) : null
                   }
+                  fallbackDriveLabel={
+                    block.notification.connectedStorageId
+                      ? driveLabelById.get(block.notification.connectedStorageId) ?? null
+                      : null
+                  }
                 />
               ),
             )}
@@ -182,9 +199,11 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
 function NotificationCard({
   notification,
   fallbackPoster = null,
+  fallbackDriveLabel = null,
 }: {
   notification: NotificationEvent;
   fallbackPoster?: string | null;
+  fallbackDriveLabel?: string | null;
 }) {
   const icon = kindIcon[notification.kind] ?? { tone: "muted", icon: Bell };
   const KindIcon = icon.icon;
@@ -228,11 +247,28 @@ function NotificationCard({
   // informative progress line(s).
   const lines = report.status === "acquired" ? [] : report.lines;
   const size = landedSize(report);
-  const hasChips = report.newlyObtained.length > 0 || report.realMissing.length > 0 || Boolean(size);
+  let driveLabels: string[] = [];
+  if (report.driveLabels && report.driveLabels.length > 0) {
+    driveLabels = report.driveLabels;
+  } else if (
+    fallbackDriveLabel &&
+    (report.status === "acquired" ||
+      report.status === "complete" ||
+      report.status === "airing" ||
+      report.status === "partial" ||
+      report.status === "replaced")
+  ) {
+    driveLabels = [fallbackDriveLabel];
+  }
+  const hasChips =
+    report.newlyObtained.length > 0 ||
+    report.realMissing.length > 0 ||
+    Boolean(size) ||
+    driveLabels.length > 0;
   // The same TMDB poster the push uses — a small thumbnail turns the row into a
   // proper media card (parity with the WeChat/Bark notification).
   const posterPath = report.posterPath ?? fallbackPoster;
-  const posterUrl = posterPath ? `${TMDB_FEED_POSTER}${posterPath}` : null;
+  const posterUrl = tmdbImageUrl(posterPath, "w342");
 
   return (
     <article className={`feed-card${posterUrl ? " has-poster" : ""}`} data-created-at={notification.createdAt}>
@@ -269,6 +305,18 @@ function NotificationCard({
         <div className="feed-card-chips">
           <ChipGroup label="本次新增" codes={report.newlyObtained} variant="is-new" />
           <ChipGroup label="缺集" codes={report.realMissing} variant="is-missing" />
+          {driveLabels.length > 0 ? (
+            <span className="feed-chip-group">
+              <span className="feed-chip-label">网盘</span>
+              <span className="feed-chips">
+                {driveLabels.map((dl) => (
+                  <span className="feed-chip" key={dl}>
+                    {dl}
+                  </span>
+                ))}
+              </span>
+            </span>
+          ) : null}
           {size ? (
             <span className="feed-chip-group">
               <span className="feed-chip-label">{size.label}</span>
@@ -278,6 +326,13 @@ function NotificationCard({
             </span>
           ) : null}
         </div>
+      ) : null}
+
+      {report.selectionPreference ? (
+        <details className="feed-pref-details">
+          <summary>选源要求</summary>
+          <p className="feed-pref-body">{report.selectionPreference}</p>
+        </details>
       ) : null}
       </div>
     </article>

@@ -75,7 +75,62 @@ describe("GuangYaStorageExecutor.transfer", () => {
     expect(attempt.id).toBe("run-1_transfer_1");
   });
 
-  it("fails LOUD on a non-magnet share link (GUANGYA_ONLY_MAGNET)", async () => {
+  it("flattens nested BT directories, treats omitted fileIndex as 0, and drops server excludeIndices", async () => {
+    const listFiles = vi
+      .fn<GuangYaStorageClient["listFiles"]>()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { fileId: "v1", parentId: SCOPE, fileName: "S01E01.mkv", fileSize: 50 * 1024 * 1024, resType: 1 },
+        { fileId: "v2", parentId: SCOPE, fileName: "S01E02.mkv", fileSize: 50 * 1024 * 1024, resType: 1 },
+      ]);
+    const resolveRes = vi.fn<GuangYaStorageClient["resolveRes"]>(async () => ({
+      resType: 1,
+      btResInfo: {
+        infoHash: "deadbeef",
+        fileName: "Show.S01",
+        excludeIndices: [1],
+        subfiles: [
+          {
+            fileName: "Disc1",
+            fileIndex: null,
+            fileSize: 0,
+            isDir: true,
+            subfiles: [
+              // Omitted protobuf uint32 zero comes through as null/0
+              { fileName: "S01E01.mkv", fileIndex: null, fileSize: 50 * 1024 * 1024 },
+              // Excluded ad video index 1
+              { fileName: "promo.mp4", fileIndex: 1, fileSize: 5 * 1024 * 1024 },
+            ],
+          },
+          {
+            fileName: "Disc2",
+            fileIndex: null,
+            fileSize: 0,
+            isDir: true,
+            subfiles: [{ fileName: "S01E02.mkv", fileIndex: 5, fileSize: 50 * 1024 * 1024 }],
+          },
+        ],
+      },
+    }));
+    const createTask = vi.fn<GuangYaStorageClient["createTask"]>(async () => "task-nested");
+    const client = fakeClient({ listFiles, resolveRes, createTask });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
+
+    const attempt = await executor.transfer({
+      workflowRunId: "run-1",
+      directoryId: SCOPE,
+      candidate: candidate(),
+    });
+
+    expect(createTask).toHaveBeenCalledTimes(1);
+    expect(createTask.mock.calls[0]![0]).toMatchObject({
+      parentId: SCOPE,
+      fileIndexes: [0, 5],
+    });
+    expect(attempt.status).toBe("succeeded");
+  });
+
+  it("fails LOUD on a share link of ANOTHER brand (夸克/115 cannot land on 光鸭)", async () => {
     const client = fakeClient();
     const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
     await expect(
@@ -84,11 +139,10 @@ describe("GuangYaStorageExecutor.transfer", () => {
         directoryId: SCOPE,
         candidate: candidate({
           type: "quark" as ResourceType,
-          providerPayload: { url: "https://www.guangyapan.com/s/abc" },
+          providerPayload: { url: "https://pan.quark.cn/s/abc" },
         }),
       }),
-    ).rejects.toThrow(/GUANGYA_ONLY_MAGNET/);
-    expect(client.createTask).not.toHaveBeenCalled();
+    ).rejects.toThrow(/GUANGYA_UNSUPPORTED_LINK/);
   });
 
   it("returns failed (not throw) when resolveRes throws on a dead magnet", async () => {
@@ -393,277 +447,167 @@ describe("GuangYaStorageExecutor item-adapter", () => {
   });
 });
 
-describe("GuangYaStorageExecutor.transferSubtitleUrl", () => {
-  const SUB_URL = "http://file1.assrt.net/download/715078/The.Matrix.1999.srt?_=1&-=abc&api=1";
-  const SUB_NAME = "The.Matrix.1999.srt";
 
-  it("lands a subtitle via create_task(newName) and reports the task's fileId (probe 2026-07-02: url tasks respect newName; status 2 carries fileId)", async () => {
-    const createTask = vi.fn<GuangYaStorageClient["createTask"]>(async () => "task-sub");
-    const listTask = vi.fn<GuangYaStorageClient["listTask"]>(async () => [
-      { taskId: "task-sub", status: 2, progress: 100, fileId: "sub-file-1" },
-    ]);
-    const listFiles = vi.fn<GuangYaStorageClient["listFiles"]>(async () => [
-      { fileId: "sub-file-1", parentId: SCOPE, fileName: SUB_NAME, fileSize: 88753, resType: 1 },
-    ]);
-    const client = fakeClient({ createTask, listTask, listFiles });
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    const attempt = await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: SUB_NAME,
-      directoryId: SCOPE,
-      workflowRunId: "run-1",
-    });
-
-    expect(createTask).toHaveBeenCalledTimes(1);
-    expect(createTask.mock.calls[0]![0]).toEqual({ url: SUB_URL, parentId: SCOPE, newName: SUB_NAME });
-    expect(attempt.status).toBe("succeeded");
-    expect(attempt.materializedFileIds).toEqual(["sub-file-1"]);
-    expect(attempt.candidateId).toBe(`subtitle:${SUB_NAME}`);
-    expect(attempt.id).toBe("run-1_subtitle_1");
-  });
-
-  it("rejects a path-y filename as a failed attempt without spending any API call", async () => {
-    const client = fakeClient();
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    const attempt = await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: "subdir/evil.ass",
-      directoryId: SCOPE,
-      workflowRunId: "run-1",
-    });
-
-    expect(attempt.status).toBe("failed");
-    expect(attempt.candidateId).toBe("subtitle:invalid_name_1");
-    expect(attempt.providerMessage).toMatch(/SUBTITLE_INVALID_FILENAME/);
-    expect(client.createTask).not.toHaveBeenCalled();
-    expect(client.listTask).not.toHaveBeenCalled();
-  });
-
-  it("reports no_target_change (not failed) when the task never completes within the poll cap — mirrors the 115 soft-miss semantics", async () => {
-    const listTask = vi.fn<GuangYaStorageClient["listTask"]>(async () => [
-      { taskId: "task-1", status: 1, progress: 10, fileId: "" },
-    ]);
-    const client = fakeClient({ listTask });
-    const executor = new GuangYaStorageExecutor({
-      client,
-      writeScopeDirectoryIds: [SCOPE],
-      subtitleTaskPollMaxPolls: 2,
-      subtitleTaskPollIntervalMs: 0,
-    });
-
-    const attempt = await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: SUB_NAME,
-      directoryId: SCOPE,
-      workflowRunId: "run-1",
-    });
-
-    expect(attempt.status).toBe("no_target_change");
-    expect(attempt.materializedFileIds).toEqual([]);
-    expect(attempt.providerMessage).toMatch(/未.*落盘|落盘超时|not.*land/i);
-  });
-
-  it("reports failed (hard provider error) when create_task rejects the url", async () => {
-    const createTask = vi.fn<GuangYaStorageClient["createTask"]>(async () => {
-      throw new Error("GUANGYA_API_FAILED: /cloudcollection/v1/create_task status=400 msg=unsupported url");
-    });
-    const client = fakeClient({ createTask });
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    const attempt = await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: SUB_NAME,
-      directoryId: SCOPE,
-      workflowRunId: "run-1",
-    });
-
-    expect(attempt.status).toBe("failed");
-    expect(attempt.providerMessage).toMatch(/GUANGYA_API_FAILED/);
-    expect(attempt.materializedFileIds).toEqual([]);
-  });
-
-  it("reports no_target_change when the task ends with a fileId that is NOT in the target directory (don't trust list_task blindly)", async () => {
-    const listTask = vi.fn<GuangYaStorageClient["listTask"]>(async () => [
-      { taskId: "task-1", status: 2, progress: 100, fileId: "sub-file-1" },
-    ]);
-    const listFiles = vi.fn<GuangYaStorageClient["listFiles"]>(async () => []);
-    const client = fakeClient({ listTask, listFiles });
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    const attempt = await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: SUB_NAME,
-      directoryId: SCOPE,
-      workflowRunId: "run-1",
-    });
-
-    expect(attempt.status).toBe("no_target_change");
-    expect(attempt.materializedFileIds).toEqual([]);
-  });
-
-  it("propagates auth errors so the worker can freeze the drive", async () => {
-    const createTask = vi.fn<GuangYaStorageClient["createTask"]>(async () => {
-      throw new GuangYaAuthError("GUANGYA_AUTH_FAILED: 401 after refresh");
-    });
-    const client = fakeClient({ createTask });
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    await expect(
-      executor.transferSubtitleUrl({
-        url: SUB_URL,
-        filename: SUB_NAME,
-        directoryId: SCOPE,
-        workflowRunId: "run-1",
-      }),
-    ).rejects.toThrow(GuangYaAuthError);
-  });
-
-  it("refuses a target directory outside the write scope", async () => {
-    const client = fakeClient();
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    await expect(
-      executor.transferSubtitleUrl({
-        url: SUB_URL,
-        filename: SUB_NAME,
-        directoryId: "outside-dir",
-        workflowRunId: "run-1",
-      }),
-    ).rejects.toThrow(/WRITE_SCOPE_VIOLATION/);
-  });
-
-  it("shares the transfer attempt counter with transfer() so ids never collide", async () => {
+describe("GuangYaStorageExecutor.transfer — 光鸭分享链转存", () => {
+  const SHARE = "https://www.guangyapan.com/s/1947711943535464528_adyMyMAqF4UM3vSl";
+  const share = (url = SHARE) => candidate({ type: "guangya" as ResourceType, providerPayload: { url } });
+  function shareClient(opts: {
+    list?: GuangYaStorageItem[];
+    token?: () => Promise<string>;
+    statuses?: number[];
+    after?: GuangYaStorageItem[];
+  } = {}) {
+    const statuses = [...(opts.statuses ?? [2])];
     const listFiles = vi
       .fn<GuangYaStorageClient["listFiles"]>()
-      // transfer(): before + after snapshots (no video lands — counter still burns)
       .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([])
-      // transferSubtitleUrl(): presence check finds the landed subtitle
-      .mockResolvedValueOnce([
-        { fileId: "sub-file-1", parentId: SCOPE, fileName: SUB_NAME, fileSize: 88753, resType: 1 },
-      ]);
-    const listTask = vi.fn<GuangYaStorageClient["listTask"]>(async () => [
-      { taskId: "task-1", status: 2, progress: 100, fileId: "sub-file-1" },
-    ]);
-    const client = fakeClient({ listFiles, listTask });
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    const video = await executor.transfer({
-      workflowRunId: "run-1",
-      directoryId: SCOPE,
-      candidate: candidate(),
+      .mockResolvedValue(opts.after ?? [{ fileId: "landed-dir", parentId: SCOPE, fileName: "[沙]丘 (2021)", fileSize: 0, resType: 2 }]);
+    const client = fakeClient({
+      listFiles,
+      getShareAccessToken: vi.fn(opts.token ?? (async () => "sat")),
+      listShareFiles: vi.fn(async () => opts.list ?? [{ fileId: "sf1", parentId: "p", fileName: "[沙]丘 (2021)", fileSize: 0, resType: 2 }]),
+      restoreShare: vi.fn(async () => "rt1"),
+      getTaskStatus: vi.fn(async () => ({ status: statuses.shift() ?? 2 })),
     });
-    const subtitle = await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: SUB_NAME,
-      directoryId: SCOPE,
-      workflowRunId: "run-1",
+    return client as GuangYaStorageClient & Required<Pick<GuangYaStorageClient, "getShareAccessToken" | "listShareFiles" | "restoreShare" | "getTaskStatus">>;
+  }
+
+  it("token → list root → restore every root item into the staging dir → poll → succeeded with landed video ids", async () => {
+    const client = shareClient({
+      after: [{ fileId: "v9", parentId: SCOPE, fileName: "Dune.2021.2160p.mkv", fileSize: 92 * 1024 ** 3, resType: 1 }],
     });
-
-    expect(video.id).toBe("run-1_transfer_1");
-    expect(subtitle.id).toBe("run-1_subtitle_2");
-  });
-});
-
-describe("GuangYaStorageExecutor.deleteFiles — non-video cleanup (真机 e2e 2026-07-02 黑客帝国3)", () => {
-  it("deletes a subtitle (non-video) file that the directory tree contains", async () => {
-    const listFiles = vi.fn<GuangYaStorageClient["listFiles"]>(async () => [
-      { fileId: "sub1", parentId: SCOPE, fileName: "多余字幕.srt", fileSize: 77944, resType: 1 },
-    ]);
-    const deleteFiles = vi.fn<GuangYaStorageClient["deleteFiles"]>(async () => {});
-    const client = fakeClient({ listFiles, deleteFiles });
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    await expect(executor.deleteFiles({ directoryId: SCOPE, fileIds: ["sub1"] })).resolves.toEqual({
-      deleted: ["sub1"],
-    });
-    expect(deleteFiles).toHaveBeenCalledWith(["sub1"]);
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share(`${SHARE}?pwd=ab`) });
+    expect(client.getShareAccessToken).toHaveBeenCalledWith("1947711943535464528_adyMyMAqF4UM3vSl", "ab");
+    expect(client.listShareFiles).toHaveBeenCalledWith("sat", "");
+    expect(client.restoreShare).toHaveBeenCalledWith({ accessToken: "sat", fileIds: ["sf1"], parentId: SCOPE });
+    expect(client.createTask).not.toHaveBeenCalled();
+    expect(attempt.status).toBe("succeeded");
+    expect(attempt.materializedFileIds).toEqual(["v9"]);
   });
 
-  it("still refuses ids that are nowhere in the directory tree", async () => {
-    const listFiles = vi.fn<GuangYaStorageClient["listFiles"]>(async () => [
-      { fileId: "sub1", parentId: SCOPE, fileName: "多余字幕.srt", fileSize: 77944, resType: 1 },
-    ]);
-    const client = fakeClient({ listFiles });
-    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE] });
-
-    await expect(executor.deleteFiles({ directoryId: SCOPE, fileIds: ["ghost"] })).rejects.toThrow(
-      /SAFETY_VIOLATION/,
-    );
-    expect(client.deleteFiles).not.toHaveBeenCalled();
+  it("an unlistable share (summary+token ok, list empty — half the real PanSou links) is a LOUD failed attempt, no restore", async () => {
+    const client = shareClient({ list: [] });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(client.restoreShare).not.toHaveBeenCalled();
+    expect(attempt.status).toBe("failed");
+    expect(attempt.providerMessage).toMatch(/GUANGYA_SHARE_EMPTY/);
   });
-});
 
-describe("GuangYaStorageExecutor.transferSubtitleUrl poll window (真机 2026-07-02 搏击俱乐部: 视频级 60×3s 窗让 3 个卡死字幕任务静默烧 9 分钟)", () => {
-  const SUB_URL = "http://file1.assrt.net/download/715078/The.Matrix.1999.srt?_=1&-=abc&api=1";
-  const SUB_NAME = "The.Matrix.1999.srt";
-
-  it("uses the SUBTITLE poll cap, not the video task cap", async () => {
-    const listTask = vi.fn<GuangYaStorageClient["listTask"]>(async () => [
-      { taskId: "task-1", status: 1, progress: 10, fileId: "" },
-    ]);
-    const client = fakeClient({ listTask });
-    const executor = new GuangYaStorageExecutor({
-      client,
-      writeScopeDirectoryIds: [SCOPE],
-      taskPollMaxPolls: 60,
-      taskPollIntervalMs: 0,
-      subtitleTaskPollMaxPolls: 2,
-      subtitleTaskPollIntervalMs: 0,
-    });
-
-    const attempt = await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: SUB_NAME,
-      directoryId: SCOPE,
+  it("PanSou's password field wins over a code in the url", async () => {
+    const client = shareClient({ after: [{ fileId: "v1", parentId: SCOPE, fileName: "a.mkv", fileSize: 5e8, resType: 1 }] });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    await executor.transfer({
       workflowRunId: "run-1",
+      directoryId: SCOPE,
+      candidate: candidate({ type: "guangya" as ResourceType, providerPayload: { url: `${SHARE}?pwd=old`, password: "fresh" } }),
     });
+    expect(client.getShareAccessToken).toHaveBeenCalledWith("1947711943535464528_adyMyMAqF4UM3vSl", "fresh");
+  });
 
+  it("a dead share (token call rejects with the server msg) is a failed attempt carrying that msg", async () => {
+    const client = shareClient({ token: async () => { throw new Error("GUANGYA_API_FAILED: /userres/v1/get_share_access_token status=200 msg=分享已失效"); } });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("failed");
+    expect(attempt.providerMessage).toContain("分享已失效");
+  });
+
+  it("a restore still running at the window's end is PENDING (no_target_change), not dead — so until-landed stops", async () => {
+    const client = shareClient({ statuses: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1], after: [] });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0, taskPollMaxPolls: 3 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
     expect(attempt.status).toBe("no_target_change");
-    expect(listTask).toHaveBeenCalledTimes(2);
+    expect(attempt.providerMessage).toMatch(/GUANGYA_RESTORE_TIMEOUT.*inspectStaging/);
   });
 
-  it("subtitle poll cap defaults to 16 (≈48s at 3s interval, mirroring the 115 subtitle window)", async () => {
-    const listTask = vi.fn<GuangYaStorageClient["listTask"]>(async () => [
-      { taskId: "task-1", status: 1, progress: 10, fileId: "" },
-    ]);
-    const client = fakeClient({ listTask });
-    const executor = new GuangYaStorageExecutor({
-      client,
-      writeScopeDirectoryIds: [SCOPE],
-      subtitleTaskPollIntervalMs: 0,
-    });
-
-    await executor.transferSubtitleUrl({
-      url: SUB_URL,
-      filename: SUB_NAME,
-      directoryId: SCOPE,
-      workflowRunId: "run-1",
-    });
-
-    expect(listTask).toHaveBeenCalledTimes(16);
+  it("restore COMPLETED but no new video (a zip-only share) is a settled failure — the next share gets tried", async () => {
+    const client = shareClient({ after: [{ fileId: "z", parentId: SCOPE, fileName: "game.zip", fileSize: 5e8, resType: 1 }] });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("failed");
+    expect(attempt.providerMessage).toMatch(/GUANGYA_SHARE_NO_VIDEO/);
   });
 
-  it("video transfer() keeps its own (wider) poll cap untouched", async () => {
-    const createTask = vi.fn<GuangYaStorageClient["createTask"]>(async () => "task-9");
-    const listTask = vi.fn<GuangYaStorageClient["listTask"]>(async () => [
-      { taskId: "task-9", status: 1, progress: 10, fileId: "" },
-    ]);
-    const listFiles = vi.fn<GuangYaStorageClient["listFiles"]>(async () => []);
-    const client = fakeClient({ createTask, listTask, listFiles });
-    const executor = new GuangYaStorageExecutor({
-      client,
-      writeScopeDirectoryIds: [SCOPE],
-      taskPollMaxPolls: 5,
-      taskPollIntervalMs: 0,
-      subtitleTaskPollMaxPolls: 2,
-      subtitleTaskPollIntervalMs: 0,
-    });
+  it("a polling error AFTER the restore was accepted is pending (no_target_change), not a dead share", async () => {
+    const client = shareClient({ after: [] });
+    client.getTaskStatus = vi.fn(async () => { throw new Error("fetch failed: ECONNRESET"); });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("no_target_change");
+    expect(attempt.providerMessage).toMatch(/GUANGYA_RESTORE_PENDING.*inspectStaging/);
+  });
 
-    await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: candidate() });
+  it("a TRANSPORT error on the restore submit itself is pending (the server may have taken it)", async () => {
+    const client = shareClient({ after: [] });
+    client.restoreShare = vi.fn(async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("no_target_change");
+    expect(attempt.providerMessage).toMatch(/GUANGYA_RESTORE_PENDING/);
+  });
 
-    expect(listTask).toHaveBeenCalledTimes(5);
+  it("a business rejection of the submit (server answered) is a settled failure", async () => {
+    const client = shareClient({ after: [] });
+    client.restoreShare = vi.fn(async () => { throw new Error("GUANGYA_API_FAILED: /userres/v1/restore_share status=200 msg=参数错误"); });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("failed");
+  });
+
+  it("a successful submit answer WITHOUT a taskId is a settled failure (nothing was accepted to land)", async () => {
+    const client = shareClient({ after: [] });
+    client.restoreShare = vi.fn(async () => { throw new Error("GUANGYA_RESTORE_SHARE_FAILED: response missing data.taskId"); });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("failed");
+    expect(attempt.providerMessage).toMatch(/GUANGYA_RESTORE_SHARE_FAILED/);
+  });
+
+  it("a failing landing reread after a submit is pending, never an exception", async () => {
+    const client = shareClient();
+    client.listFiles = vi.fn<GuangYaStorageClient["listFiles"]>().mockResolvedValueOnce([]).mockRejectedValue(new Error("fetch failed"));
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("no_target_change");
+    expect(attempt.providerMessage).toMatch(/GUANGYA_RESTORE_PENDING.*回读/);
+  });
+
+  it("a PARTIAL landing of a still-running restore is succeeded but keeps the pending note", async () => {
+    const client = shareClient({ statuses: [1, 1, 1], after: [{ fileId: "e1", parentId: SCOPE, fileName: "S01E01.mkv", fileSize: 5e8, resType: 1 }] });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0, taskPollMaxPolls: 3 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("succeeded");
+    expect(attempt.materializedFileIds).toEqual(["e1"]);
+    expect(attempt.providerMessage).toMatch(/GUANGYA_RESTORE_TIMEOUT.*inspectStaging/);
+  });
+
+  it("polls exactly taskPollMaxPolls times and does not sleep after the last one", async () => {
+    const client = shareClient({ statuses: [1, 1, 1, 1], after: [] });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0, taskPollMaxPolls: 3 });
+    await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(client.getTaskStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it("an explicit terminal task status after acceptance is still a real failure", async () => {
+    const client = shareClient({ statuses: [3], after: [] });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    const attempt = await executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() });
+    expect(attempt.status).toBe("failed");
+    expect(attempt.providerMessage).toMatch(/GUANGYA_RESTORE_FAILED/);
+  });
+
+  it("an auth error is rethrown (freeze the drive), never absorbed into a failed attempt", async () => {
+    const client = shareClient({ token: async () => { throw new GuangYaAuthError("GUANGYA_AUTH_FAILED: 401 after refresh"); } });
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    await expect(executor.transfer({ workflowRunId: "run-1", directoryId: SCOPE, candidate: share() })).rejects.toBeInstanceOf(GuangYaAuthError);
+  });
+
+  it("the write-scope guard still applies to share transfers", async () => {
+    const client = shareClient();
+    const executor = new GuangYaStorageExecutor({ client, writeScopeDirectoryIds: [SCOPE], taskPollIntervalMs: 0 });
+    await expect(executor.transfer({ workflowRunId: "run-1", directoryId: "elsewhere", candidate: share() })).rejects.toThrow(/WRITE_SCOPE|scope/i);
+    expect(client.restoreShare).not.toHaveBeenCalled();
   });
 });

@@ -7,8 +7,12 @@
   --bg-raised: #1f1f1f;
   --bg-card: #252525;
   --bg-card-alt: #272727;
+  /* A dark pill (chip) under the pointer. */
+  --bg-chip-hover: #2e2e2e;
   --accent: #1ed760;
   --accent-press: #169c46;
+  /* Hover green of green buttons (Spotify #3be477); the message card's 现在处理 / 发送. */
+  --accent-hover: #3be477;
   --text: #ffffff;
   --text-muted: #b3b3b3;
   --text-soft: #cbcbcb;
@@ -20,6 +24,8 @@
   --text-faint: #8f8f8f;
   --radius-pill: 9999px;
   --radius-card: 8px;
+  /* 面板内块与块之间的细线；settings-tabs 的下边线用的就是这个值 */
+  --divider: #2a2a2a;
   --shadow-heavy: rgba(0, 0, 0, 0.5) 0px 8px 24px;
   --font-stack: "CircularSp", "Circular", "Inter", "PingFang SC", "Microsoft YaHei",
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
@@ -398,6 +404,42 @@ p {
 
 .search-box-large input {
   width: 320px;
+}
+
+/* 媒体库标题行的盘内快速查找框（.search-box 小变体，LibraryQuickFind）。 */
+.search-box-compact {
+  width: 230px;
+  height: 36px;
+  padding: 0 12px;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.search-box-compact input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+/* 清空按钮仅 query 非空时渲染。 */
+.search-box-compact-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px;
+  /* 命中区不小于 WCAG 2.5.8 的 24×24 触摸最小尺寸（图标仍 14px）。 */
+  min-width: 24px;
+  min-height: 24px;
+  flex-shrink: 0;
+  font-family: inherit;
+}
+
+.search-box-compact-clear:hover {
+  color: var(--text);
 }
 
 .search-box input::placeholder {
@@ -896,6 +938,33 @@ p {
   opacity: 0.6;
 }
 
+/* 待换: a user asked for this episode to be replaced and no new file has landed yet
+   (the old one is still there). Added on top of the cell's state class with the same
+   specificity, so these rules must come after EVERY state rule above — unaired and
+   unknown included (their faint border, muted text and 0.6 opacity would otherwise win). */
+.episode-cell.swap {
+  position: relative;
+  background: rgba(243, 114, 127, 0.14);
+  border-color: var(--negative);
+  color: var(--text);
+  opacity: 1;
+}
+
+.episode-cell.swap span {
+  color: var(--negative);
+}
+
+.episode-cell.swap::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--negative);
+}
+
 .side-stack {
   display: flex;
   flex-direction: column;
@@ -1051,7 +1120,7 @@ p {
   width: 180px;
   min-width: 180px;
   aspect-ratio: 2 / 3;
-  border-radius: 10px;
+  border-radius: var(--radius-card);
 }
 
 .skeleton-hub-titleblock {
@@ -1184,7 +1253,7 @@ p {
     justify-content: center;
     white-space: nowrap;
     position: relative;
-    border-radius: 10px;
+    border-radius: var(--radius-card);
   }
 
   /* Count badge overlays the icon (top-right) instead of dropping below the label
@@ -1254,7 +1323,7 @@ p {
     min-width: 180px;
     background: var(--bg-surface);
     border: 1px solid var(--border, #2a2a2a);
-    border-radius: 10px;
+    border-radius: var(--radius-card);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
     padding: 4px;
     z-index: 60;
@@ -1284,6 +1353,19 @@ p {
 
   .search-box input,
   .search-box-large input {
+    width: 100%;
+  }
+
+  /* 媒体库查找框换行到标题行下方（860px 断点惯例）。 */
+  .library-find-heading {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .search-box-compact {
+    /* 上方 .search-box 的 flex:1 把 flex-basis 压成 0%，会吃掉这里的 width:100%，
+       查找框挤在标题行右侧缩成小条不换行——flex:none 让 width 生效、换到标题下方。 */
+    flex: none;
     width: 100%;
   }
 
@@ -1575,6 +1657,45 @@ p {
 .feed-chip.is-new { color: var(--accent); background: rgba(30, 215, 96, 0.1); }
 .feed-chip.is-missing { color: var(--warning); background: rgba(255, 164, 43, 0.1); }
 
+.feed-pref-details {
+  margin-top: 8px;
+}
+.feed-card.has-poster .feed-pref-details {
+  padding-left: 0;
+}
+.feed-pref-details > summary {
+  display: inline-block;
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  list-style: none;
+}
+.feed-pref-details > summary::-webkit-details-marker {
+  display: none;
+}
+.feed-pref-details > summary::after {
+  content: " ▸";
+}
+.feed-pref-details[open] > summary::after {
+  content: " ▾";
+}
+.feed-pref-details > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.feed-pref-body {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Routine sweep — the "nothing changed" checks folded into one quiet card that
    names each show it verified, instead of a "其余 N 部" count. */
 .routine-card {
@@ -1865,6 +1986,13 @@ p {
   border: 1px solid rgba(83, 157, 245, 0.55);
 }
 
+/* 待换 (「N 集待换」/「待换资源」) — negative red, like the 待换 episode cells. */
+.hub-badge.tone-red {
+  color: var(--negative);
+  background: rgba(243, 114, 127, 0.16);
+  border: 1px solid rgba(243, 114, 127, 0.55);
+}
+
 .card-badge {
   margin-left: 8px;
   vertical-align: 1px;
@@ -1890,7 +2018,7 @@ p {
   display: block;
   width: 100%;
   padding-bottom: 150%;
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   overflow: hidden;
   background: linear-gradient(160deg, #2a2a2a 0%, #1c1c1c 100%);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
@@ -2020,7 +2148,7 @@ p {
 .skeleton-poster {
   width: 100%;
   padding-bottom: 150%;
-  border-radius: 10px;
+  border-radius: var(--radius-card);
 }
 
 /* Title hub */
@@ -2176,7 +2304,7 @@ p {
   width: 180px;
   min-width: 180px;
   aspect-ratio: 2 / 3;
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   overflow: hidden;
   background: linear-gradient(160deg, #2a2a2a 0%, #1c1c1c 100%);
   box-shadow: var(--shadow-heavy);
@@ -2703,7 +2831,7 @@ select.setting-control {
   overflow-y: auto;
   background: var(--bg-raised);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   box-shadow: var(--shadow-heavy);
 }
 
@@ -3251,8 +3379,16 @@ select.setting-control {
 
 .act-confirm {
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
   margin-left: auto;
+}
+
+/* The two buttons move as one when the group wraps (never 「留着」 alone). */
+.act-confirm-buttons {
+  display: inline-flex;
+  gap: 6px;
 }
 
 .act-confirm-yes,
@@ -3263,6 +3399,7 @@ select.setting-control {
   border: 1px solid var(--border);
   background: none;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .act-confirm-yes {
@@ -3272,6 +3409,15 @@ select.setting-control {
 
 .act-confirm-no {
   color: var(--text-muted);
+}
+
+/* Cancelling a replace run: one muted line saying where the message goes. On a narrow
+   row the confirm group wraps: this line above, the buttons below. */
+.act-confirm-note {
+  align-self: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3315,7 +3461,7 @@ select.setting-control {
   align-items: center;
   gap: 8px;
   padding: 9px 10px;
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   cursor: pointer;
   list-style: none;
   background: var(--bg-raised);
@@ -3340,7 +3486,7 @@ select.setting-control {
   gap: 2px;
   margin-top: 4px;
   padding: 4px;
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.06);
 }
@@ -3626,7 +3772,7 @@ select.setting-control {
   align-items: center;
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   padding: 12px 12px 12px 16px;
 }
 .attention-item::before {
@@ -3670,9 +3816,6 @@ select.setting-control {
   padding: 8px 12px;
   font-size: 12px;
 }
-.attention-item-prompt {
-  margin-top: 8px;
-}
 .attention-item-dismiss {
   flex: 0 0 auto;
   border: none;
@@ -3711,88 +3854,13 @@ select.setting-control {
   color: #06210f;
 }
 
-/* ---------- deployment update hint (self-host compose, Settings top) ---------- */
-.update-card {
-  max-width: 720px;
-  margin-bottom: 24px;
-  background: rgba(30, 215, 96, 0.08);
-  border: 1px solid rgba(30, 215, 96, 0.25);
-  border-radius: var(--radius-card);
-  padding: 16px;
-}
-.update-card-heading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--accent);
-  margin-bottom: 8px;
-}
-.update-card p {
-  color: var(--text-soft);
-}
-.update-card code {
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.08);
-  border-radius: 4px;
-  padding: 1px 5px;
-}
-.update-card-actions {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  margin-top: 12px;
-  flex-wrap: wrap;
-}
-.update-card .ghost-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.update-link {
-  text-decoration: none;
-}
-.update-copy-textarea {
-  width: 100%;
-  margin-top: 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(0, 0, 0, 0.25);
-  color: var(--text-soft);
-  padding: 10px;
-  font: inherit;
-  resize: vertical;
-}
-.update-copy-block {
-  min-width: 180px;
-}
-.update-prompt-details {
-  margin-top: 10px;
-  font-size: 12px;
-}
-.update-prompt-details summary {
-  color: var(--text-muted);
-  cursor: pointer;
-  list-style: none;
-}
-.update-prompt-details summary::-webkit-details-marker {
-  display: none;
-}
-.update-prompt-details pre {
-  white-space: pre-wrap;
-  color: var(--text-soft);
-  background: rgba(0, 0, 0, 0.25);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 8px;
-  padding: 10px;
-  max-width: 520px;
-}
 
 /* ---------- GitHub nameplate (Settings page bottom — quiet 暗记 + CTA) ---------- */
 .github-nameplate {
   margin-top: 32px;
   padding-top: 16px;
   border-top: 1px solid var(--border, #2a2a2a);
-  max-width: 720px;
+  /* Spans the main column, so it lines up under wide grids (search / library) too. */
 }
 .github-nameplate-link {
   display: inline-flex;
@@ -3827,6 +3895,133 @@ select.setting-control {
     white-space: normal;
   }
 }
+
+/* Hallmark · component: support-dialog · genre: modern-minimal · theme: project (apps/web/DESIGN.md, Spotify)
+ * states: trigger default · hover · focus-visible · dialog open · close
+ * 设置页底部铭牌里的「请作者喝杯咖啡」：一行文字按钮，点开才出现收款码。 */
+.github-nameplate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 18px;
+  row-gap: 8px;
+}
+.support-author-trigger {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s var(--ease-out, ease-out);
+}
+.support-author-trigger:hover {
+  color: var(--text);
+}
+.support-author-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+.support-author-dialog {
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text);
+  box-shadow: var(--shadow-heavy);
+  max-width: min(460px, calc(100vw - 32px));
+  width: 100%;
+  /* Short viewports (landscape phones): scroll inside the dialog so 关闭 stays reachable. */
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.support-author-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}
+.support-author-panel {
+  padding: 22px 22px 18px;
+}
+.support-author-title {
+  margin: 0 0 8px;
+  font-size: 17px;
+  font-weight: 700;
+}
+.support-author-copy,
+.support-author-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+.support-author-codes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 16px 0 12px;
+}
+.support-author-codes figure {
+  margin: 0;
+  text-align: center;
+}
+.support-author-codes img {
+  display: block;
+  width: 100%;
+  height: auto;
+  /* The two codes differ in shape (WeChat is wider): same box, contained, so the captions line up. */
+  aspect-ratio: 2 / 3;
+  object-fit: contain;
+  border-radius: 8px;
+}
+.support-author-codes figcaption {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.support-author-note a {
+  color: var(--text);
+}
+.support-author-close {
+  margin-top: 14px;
+}
+
+/* Hallmark · component: update-tab · genre: modern-minimal · theme: project (Spotify tokens) */
+.update-tab .panel + .panel { margin-top: 12px; }
+.update-status-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.update-version { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }
+.update-faint { font-size: 12px; color: var(--text-faint); }
+.update-muted { margin: 10px 0 0; font-size: 12.5px; line-height: 1.55; color: var(--text-muted); }
+.update-muted a { color: var(--text); }
+.update-download { margin-top: 14px; }
+.update-download .primary-button { text-decoration: none; }
+.update-download .update-muted { margin-top: 8px; }
+.update-log-title { margin: 0 0 8px; font-size: 13.5px; font-weight: 600; }
+.update-release { border-top: 1px solid var(--divider); padding: 10px 0; }
+.update-release:first-of-type { border-top: 0; }
+.update-release-head { display: flex; gap: 10px; align-items: center; }
+.update-older { border-top: 1px solid var(--divider); padding-top: 10px; }
+.update-older > summary { cursor: pointer; font-size: 12.5px; color: var(--text-muted); }
+.update-release ul { margin: 8px 0 0; padding: 0; list-style: none; }
+.update-release li { position: relative; padding-left: 44px; font-size: 13px; line-height: 1.6; color: var(--text-soft); }
+.update-kind { position: absolute; left: 0; top: 2px; font-size: 10.5px; font-weight: 600; color: var(--text-faint); }
+.update-kind.is-add { color: var(--accent); }
+.update-kind.is-fix { color: var(--info); }
+.update-status-side { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.update-progress { margin-top: 12px; }
+.update-bar { height: 4px; border-radius: 2px; background: var(--bg-card); margin-top: 8px; overflow: hidden; }
+.update-bar > i { display: block; height: 100%; background: var(--accent); transition: width 0.4s var(--ease-out, ease-out); }
+.update-now { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.update-cmd { margin: 8px 0 0; padding: 10px 12px; border-radius: var(--radius-card); background: var(--bg-raised); font-size: 12.5px; overflow-x: auto; }
+.update-warn { margin: 10px 0 0; font-size: 12.5px; line-height: 1.55; color: var(--warning); }
+.update-failure summary { cursor: pointer; font-size: 12.5px; color: var(--text-muted); }
+.update-migrate .ghost-button { margin-top: 8px; }
+.update-auto-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.update-auto-row .service-toggle { font-size: 13.5px; color: var(--text); }
+.update-auto-row .setting-control { width: auto; }
 
 /* 搜索页空态「近期热门」发现区(#95)。Tab 药丸复用 .filter-pill。 */
 .trending {
@@ -3891,7 +4086,7 @@ select.setting-control {
 .trending-poster {
   position: relative;
   aspect-ratio: 2 / 3;
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   overflow: hidden;
   background: var(--surface-1, #17171a);
   border: 0.5px solid var(--border, #2a2a2e);
@@ -4122,6 +4317,9 @@ select.setting-control {
 .drive-card-actions .secondary-button {
   font-size: 12px;
   padding: 3px 10px;
+  /* A long 测试连接 result sits beside the button: let the message wrap, never the label. */
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .drive-add-heading {
@@ -4196,4 +4394,1826 @@ select.setting-control {
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: var(--radius-card);
   padding: 14px;
+}
+
+/* Hallmark · component: service-block · genre: modern-minimal · theme: project (apps/web/DESIGN.md, Spotify)
+ * states: default · details open/closed · summary :focus-visible · pill tones on/neutral/warn/off
+ * 设置 → 资源与服务：面板内每个服务一段固定节奏（名称 + 胶囊 → 一句话 → 说明▸ → 字段 → 动作行）。 */
+.service-block + .service-block {
+  border-top: 1px solid var(--divider);
+  margin-top: 18px;
+  padding-top: 16px;
+}
+.service-block-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+.service-block-name {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+/* 头部行尾的操作位（ServiceBlock 的 headerAction）：flex 行里推到最右；行太窄被
+ * wrap 到第二行时仍贴右，与胶囊同享行的 gap。 */
+.service-block-head-action {
+  margin-left: auto;
+}
+/* 「换回免费模型」（ServiceBlock.headerAction）：主模型块标题行尾的描边小按钮，
+ * mockup 定稿样式（描边胶囊、透明底、软色文字）。次级动作，不与保存按钮争视觉
+ * 权重；hover 才点亮描边提示可点。 */
+.restore-free-llm-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  line-height: 1.4;
+  background: transparent;
+  color: var(--text-soft);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.restore-free-llm-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.restore-free-llm-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.restore-free-llm-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+/* inline-block, not inline-flex: text-overflow needs a block container, and a
+ * user-typed model id (「已配置 · accounts/fireworks/models/…」) must ellipsize
+ * inside the panel instead of widening the page. Full text is in the title attr. */
+.service-pill {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+  height: 20px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.service-pill.is-on {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  color: var(--accent);
+}
+.service-pill.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 55%, transparent);
+  color: var(--warning);
+}
+.service-pill.is-off {
+  border-color: rgba(255, 255, 255, 0.12);
+  color: var(--text-faint);
+}
+.service-block-summary {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+.service-block-details {
+  margin: -4px 0 12px;
+}
+.service-block-details > summary {
+  display: inline-block;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-faint);
+  list-style: none;
+}
+.service-block-details > summary::-webkit-details-marker {
+  display: none;
+}
+.service-block-details > summary::after {
+  content: " ▸";
+}
+.service-block-details[open] > summary::after {
+  content: " ▾";
+}
+.service-block-details > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.service-block-details-body {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+.service-block-details-body p {
+  margin: 0 0 8px;
+}
+.service-block-details-body a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.service-block-details-body a:hover {
+  text-decoration: underline;
+}
+/* 多字段表单的底部动作行（单字段表单仍把保存放在输入框右侧的 .setting-row 里） */
+.service-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 4px;
+}
+.service-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+/* Agent 记忆面板（详情页 + 设置 → AI 模型） */
+/* Hallmark · component: agent-memory (work notes + settings numbers) · genre: modern-minimal
+ * theme: project (apps/web/DESIGN.md, Spotify) · states: collapsed · expanded · show-more · row hover
+ * · delete :focus-visible · disabled · deleted + undo toast · error */
+/* Same gutter as .hub-seasons / .hub-body (32px desktop, 16px ≤860px), so the notes
+ * line sits flush under the season rows. */
+.hub-memory {
+  position: relative;
+  z-index: 1;
+  margin: 12px 32px 8px;
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+}
+@media (max-width: 860px) {
+  .hub-memory {
+    margin: 12px 16px 8px;
+  }
+}
+.memory-notes > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.memory-notes > summary::-webkit-details-marker {
+  display: none;
+}
+.memory-notes > summary::after {
+  content: "▸";
+  margin-left: auto;
+  color: var(--text-faint);
+}
+.memory-notes[open] > summary::after {
+  content: "▾";
+}
+.memory-notes > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+.memory-notes-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.memory-notes-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+.memory-note {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border-radius: 6px;
+}
+.memory-note + .memory-note {
+  border-top: 1px solid var(--divider);
+}
+.memory-note:hover {
+  background: var(--bg-raised);
+}
+.memory-note-text {
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.memory-note-text small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.memory-note-verdict {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+.memory-note-verdict.is-works {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.memory-note-verdict.is-avoid {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+}
+.memory-note-delete {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 140ms ease-out, background-color 140ms ease-out;
+}
+.memory-note:hover .memory-note-delete,
+.memory-note-delete:hover {
+  opacity: 1;
+  background: var(--bg-card);
+  color: var(--text);
+}
+.memory-note-delete:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.memory-note-delete:disabled {
+  cursor: default;
+  opacity: 0.3;
+}
+@media (hover: none) {
+  .memory-note-delete {
+    opacity: 1;
+  }
+}
+.memory-notes-more {
+  margin: 6px 0 0 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+.memory-notes-more::after {
+  content: " ▾";
+}
+.memory-notes-more:hover {
+  color: var(--text);
+}
+.memory-notes-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.memory-notes-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-card);
+  background: var(--bg-card);
+  font-size: 12.5px;
+  color: var(--text);
+}
+.memory-notes-toast button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  font-weight: 700;
+  color: var(--accent);
+  cursor: pointer;
+}
+.memory-notes-toast button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.memory-notes-error {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--negative);
+}
+.memory-stats {
+  display: grid;
+  gap: 8px;
+}
+.memory-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.memory-stat {
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  background: var(--bg-raised);
+}
+.memory-stat b {
+  display: block;
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.memory-stat span {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.memory-stats-recent {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.memory-stats-recent strong {
+  color: var(--accent);
+}
+.memory-stats + .memory-notes {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+}
+@media (max-width: 420px) {
+  .memory-stats-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .memory-note-delete {
+    transition: none;
+  }
+}
+
+/* 给 agent 留言（详情页） */
+/* Hallmark · component: user-message thread · genre: modern-minimal · theme: project (apps/web/DESIGN.md, Spotify)
+ * pixel standard: docs/superpowers/design/2026-09-26-user-message-mockup.html (its rules, um- prefixed; colours from
+ * the :root tokens only) · states: resting · composing + chips · picking (blue cells, green tags) · waiting
+ * (修改/撤回/现在处理) · editing · queued · processing (equalizer) · answered (track list · 不换了 + undo toast · copy
+ * path) · film 待换 bar · unidentified · error. Motion is transform/opacity only and stops under reduced motion. */
+/* Same gutter as .hub-memory, directly under the season rows (TV) or the synopsis (film). */
+.hub-message {
+  position: relative;
+  z-index: 1;
+  margin: 12px 32px 8px;
+}
+@media (max-width: 860px) {
+  .hub-message {
+    margin: 12px 16px 8px;
+  }
+}
+/* The mockup's metrics: normal line-height unless a rule says otherwise. */
+.um-thread {
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+  line-height: normal;
+}
+.um-thread-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.um-thread-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+/* Where the focus lands when the undo toast goes (focusable from script only). */
+.um-thread-head h3:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.um-meta {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+/* Resting composer = the search pill; the same box opens into a multi-line one. */
+.um-compose.is-below {
+  margin-top: 14px;
+}
+.um-composer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 18px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  box-shadow: var(--bg-base) 0 1px 0, var(--border-soft) 0 0 0 1px inset;
+  cursor: text;
+  transition: box-shadow 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.um-composer:focus-within {
+  box-shadow: 0 0 0 2px var(--text) inset;
+}
+/* One line in the pill; a hint longer than the pill (a phone) wraps onto a second
+ * line instead of being cut off: field-sizing sizes the empty box to its placeholder. */
+.um-composer textarea {
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  min-height: 36px;
+  margin: 0;
+  padding: 8px 0;
+  overflow: hidden;
+  resize: none;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: 14px/20px var(--font-stack);
+  field-sizing: content;
+}
+@supports not (field-sizing: content) {
+  @media (max-width: 480px) {
+    .um-composer:not(.is-open) textarea {
+      min-height: 56px;
+    }
+  }
+}
+.um-composer textarea:focus {
+  outline: none;
+}
+.um-composer textarea::placeholder {
+  color: var(--text-faint);
+}
+.um-composer.is-open {
+  flex-wrap: wrap;
+  align-items: flex-end;
+  padding: 12px 12px 10px 16px;
+  border-radius: 16px;
+}
+.um-composer.is-open textarea {
+  flex: 1 1 100%;
+  min-height: 58px;
+  max-height: 240px;
+  padding: 2px 0 8px;
+  overflow-y: auto;
+  line-height: 1.55;
+}
+.um-tools {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Chips — Spotify filter pills; the green ones are the picked episodes. */
+.um-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.um-chip {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--bg-card);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: normal;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.um-chip:hover {
+  background: var(--bg-chip-hover);
+}
+.um-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.um-chip:active {
+  transform: translateY(1px);
+}
+.um-chip.um-ep-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 10px;
+  background: var(--accent);
+  color: var(--bg-base);
+  font-weight: 700;
+}
+.um-chip.um-ep-tag:hover {
+  background: var(--accent-hover);
+}
+.um-chip.um-ep-tag b {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--bg-base) 12%, transparent);
+  font-size: 10px;
+}
+
+/* Buttons: ghost (修改/撤回/选集数), outline (再留一条/不换了), green (现在处理/保存). */
+.um-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: normal;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 100ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.um-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.um-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.um-btn svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.um-btn.is-outline {
+  box-shadow: 0 0 0 1px var(--border-soft) inset;
+}
+.um-btn.is-outline:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px var(--text) inset;
+}
+.um-btn.is-ghost {
+  padding: 8px 10px;
+  color: var(--text-muted);
+}
+.um-btn.is-ghost:hover:not(:disabled) {
+  color: var(--text);
+}
+.um-btn.is-ghost[aria-pressed="true"] {
+  background: var(--bg-card);
+  color: var(--text);
+}
+.um-btn.is-go {
+  background: var(--accent);
+  color: var(--bg-base);
+}
+.um-btn.is-go:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.um-btn.is-go:active:not(:disabled) {
+  background: var(--accent-press);
+}
+.um-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+/* The round green 发送 — the play button. */
+.um-go {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--bg-base);
+  cursor: pointer;
+  transition: transform 100ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.um-go:hover:not(:disabled) {
+  transform: scale(1.04);
+  background: var(--accent-hover);
+}
+.um-go:active:not(:disabled) {
+  transform: scale(0.96);
+  background: var(--accent-press);
+}
+.um-go:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+.um-go:disabled {
+  background: var(--bg-card);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+.um-go svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* The episode picker: the season grid's cells as buttons; picked = blue. */
+.um-pick {
+  margin-top: 12px;
+}
+.um-pick-season {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+.um-pick-season:first-child {
+  margin-top: 0;
+}
+.um-pick-grid .episode-cell {
+  width: 100%;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.um-pick-grid .episode-cell:hover {
+  border-color: var(--text);
+}
+.um-pick-grid .episode-cell:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.um-pick-grid .episode-cell[aria-pressed="true"] {
+  border-color: var(--info);
+  background: color-mix(in srgb, var(--info) 22%, transparent);
+  color: var(--text);
+}
+.um-pick-grid .episode-cell[aria-pressed="true"] span {
+  color: var(--info);
+}
+.um-pick-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.um-pick-bar .um-btn {
+  margin-left: auto;
+}
+
+/* Message rows. */
+.um-msg {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 12px;
+}
+.um-msg + .um-msg {
+  margin-top: 14px;
+}
+.um-av {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  font-size: 13px;
+  font-weight: 700;
+}
+.um-av.is-me {
+  background: var(--border);
+  color: var(--text);
+}
+.um-av.is-agent {
+  background: var(--bg-card);
+  color: var(--accent);
+}
+.um-av svg {
+  width: 16px;
+  height: 16px;
+}
+.um-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.um-who b {
+  color: var(--text);
+  font-weight: 700;
+}
+.um-body {
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.um-body.is-locked {
+  color: var(--text-soft);
+}
+.um-ep-inline {
+  display: inline-block;
+  margin: 0 1px;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--bg-card);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.um-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.um-status.is-wait {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.um-status.is-run {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.um-status.is-done {
+  color: var(--text-muted);
+  background: var(--bg-card);
+}
+.um-msg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-top: 8px;
+  margin-left: -10px;
+}
+.um-msg-actions .um-btn.is-go {
+  margin-left: auto;
+}
+.um-edit {
+  margin-top: 2px;
+}
+/* Saved: the new words stay on show, not editable, until the refreshed render has them. */
+.um-edit .um-composer textarea:disabled {
+  color: var(--text-soft);
+  cursor: default;
+}
+
+/* 正在处理: Spotify's now-playing equalizer, and the run's live line. */
+.um-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  width: 12px;
+  height: 11px;
+}
+.um-eq i {
+  width: 2px;
+  border-radius: 1px;
+  background: currentColor;
+  transform-origin: bottom;
+  animation: um-eq 900ms cubic-bezier(0.16, 1, 0.3, 1) infinite alternate;
+}
+.um-eq i:nth-child(1) {
+  height: 40%;
+  animation-delay: -300ms;
+}
+.um-eq i:nth-child(2) {
+  height: 100%;
+  animation-delay: -600ms;
+}
+.um-eq i:nth-child(3) {
+  height: 60%;
+  animation-delay: -150ms;
+}
+@keyframes um-eq {
+  from {
+    transform: scaleY(0.3);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+.um-ticker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  color: var(--text-soft);
+  font-size: 13px;
+}
+.um-ticker > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The reply as a track list. */
+.um-tracks {
+  margin-top: 8px;
+  overflow: hidden;
+  border-radius: 6px;
+}
+.um-tracks-head,
+.um-track {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 72px 128px;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+}
+.um-tracks.is-movie .um-track {
+  grid-template-columns: minmax(0, 1fr) 72px 128px;
+}
+.um-tracks-head {
+  height: 32px;
+  border-bottom: 1px solid var(--divider);
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+.um-tracks-head > span:nth-child(n + 3) {
+  text-align: right;
+}
+.um-track {
+  min-height: 56px;
+  border-radius: 6px;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.um-track:hover {
+  background: var(--bg-raised);
+}
+.um-no {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.um-res {
+  min-width: 0;
+}
+.um-res b {
+  display: block;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 400;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.um-res small {
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.um-track.is-fail .um-res b {
+  color: var(--text-muted);
+}
+.um-size {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.um-out {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.um-out.is-ok {
+  color: var(--accent);
+}
+.um-out.is-bad {
+  color: var(--negative);
+}
+.um-out.is-off {
+  color: var(--text-faint);
+  font-weight: 400;
+}
+.um-out svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.um-out-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* 不换了 takes the place of 继续找 under the pointer or keyboard focus. It stays in the tab
+ * order (opacity, not display), so a keyboard reaches it without a focusable row. */
+.um-keep {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  box-shadow: 0 0 0 1px var(--border-soft) inset;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: normal;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.um-keep:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px var(--text) inset;
+}
+.um-keep:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* While a replace run of the work is processing (its title says why). */
+.um-keep:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+.um-track.is-fail:hover .um-keep,
+.um-keep:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* Only a row that has a 不换了 trades 继续找 for it: a film's row has none (its 不换了 is on
+ * the red bar above), and must keep saying 继续找. */
+.um-track.is-fail:hover .um-out:has(.um-keep) .um-out-label,
+.um-out:has(.um-keep:focus-visible) .um-out-label {
+  opacity: 0;
+}
+
+.um-note {
+  margin-top: 8px;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.um-note.is-faint {
+  color: var(--text-faint);
+}
+
+/* Where the old files are; each path copies. */
+.um-oldfile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+.um-oldfile.is-list {
+  display: block;
+}
+.um-oldfile.is-list > span {
+  display: block;
+  margin-bottom: 6px;
+}
+.um-oldfile-files {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+}
+.um-oldfile-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.um-oldfile code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-soft);
+  font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.um-copy {
+  flex: none;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: normal;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.um-copy:hover {
+  color: var(--text);
+}
+.um-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.um-copy[data-state="copied"] {
+  color: var(--accent);
+}
+
+.um-reply-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.um-reply-foot .um-btn {
+  margin-left: auto;
+}
+
+.um-error {
+  margin-top: 10px;
+  color: var(--negative);
+  font-size: 12px;
+}
+
+/* 之前的留言 · N 条 */
+.um-earlier {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+}
+.um-earlier > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  list-style: none;
+  cursor: pointer;
+}
+.um-earlier > summary::-webkit-details-marker {
+  display: none;
+}
+.um-earlier > summary::after {
+  content: "▸";
+  margin-left: auto;
+  color: var(--text-faint);
+}
+.um-earlier[open] > summary::after {
+  content: "▾";
+}
+.um-earlier > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.um-earlier-body {
+  margin-top: 14px;
+}
+
+/* A film still 待换: the red bar above the card. */
+.um-movie-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--negative) 9%, var(--bg-surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--negative) 35%, transparent) inset;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.um-movie-state > span {
+  flex: 1;
+  min-width: 200px;
+}
+.um-movie-state b {
+  color: var(--negative);
+}
+
+/* The undo toast — Spotify's white pill at the bottom of the screen. */
+.um-toast-row {
+  position: fixed;
+  right: 0;
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  left: 0;
+  z-index: 60;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+  pointer-events: none;
+}
+.um-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  max-width: 100%;
+  padding: 10px 10px 10px 16px;
+  border-radius: 6px;
+  background: var(--text);
+  box-shadow: var(--shadow-heavy);
+  color: var(--bg-base);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: normal;
+  pointer-events: auto;
+}
+.um-toast button {
+  flex: none;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--bg-base);
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.um-toast button:focus-visible {
+  outline: 2px solid var(--bg-base);
+}
+
+/* Phones: the toast sits above the fixed bottom tab bar (57px + the safe area). */
+@media (max-width: 860px) {
+  .um-toast-row {
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  }
+}
+/* Touch screens have no hover: 不换了 always shows, beside 继续找. */
+@media (hover: none) {
+  .um-keep {
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+  .um-track.is-fail:hover .um-out:has(.um-keep) .um-out-label,
+  .um-out:has(.um-keep:focus-visible) .um-out-label {
+    opacity: 1;
+  }
+}
+@media (max-width: 720px) {
+  .um-tracks-head {
+    display: none;
+  }
+  .um-track {
+    grid-template-columns: 36px minmax(0, 1fr);
+    padding: 8px 10px;
+  }
+  .um-track .um-size {
+    grid-column: 2;
+    margin-top: -6px;
+    text-align: left;
+  }
+  .um-track .um-out {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+  .um-tracks.is-movie .um-track {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .um-tracks.is-movie .um-track .um-size,
+  .um-tracks.is-movie .um-track .um-out {
+    grid-column: 1;
+  }
+  .um-res small {
+    white-space: normal;
+  }
+  .um-keep {
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+  .um-track.is-fail:hover .um-out:has(.um-keep) .um-out-label,
+  .um-out:has(.um-keep:focus-visible) .um-out-label {
+    opacity: 1;
+  }
+  .um-oldfile {
+    flex-wrap: wrap;
+  }
+  .um-oldfile-files {
+    flex-basis: 100%;
+  }
+  .um-oldfile code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .um-eq i {
+    animation: none;
+  }
+  .um-composer,
+  .um-chip,
+  .um-btn,
+  .um-go,
+  .um-track,
+  .um-keep,
+  .um-out-label,
+  .um-pick-grid .episode-cell {
+    transition: none;
+  }
+  .um-chip:active,
+  .um-btn:active:not(:disabled),
+  .um-go:hover:not(:disabled),
+  .um-go:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+/* 设置 → 获取偏好 → 选源要求（#372） */
+.selection-pref-form {
+  gap: 12px;
+}
+.selection-pref-unsaved {
+  margin: 0;
+  color: var(--text-muted);
+}
+.selection-pref-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.selection-pref-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-pill);
+  background: var(--bg-card);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+.selection-pref-chip:hover:not(:disabled) {
+  background: var(--bg-chip-hover);
+  color: var(--text);
+}
+.selection-pref-chip.is-active {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-card));
+  color: var(--accent);
+  font-weight: 600;
+}
+.selection-pref-chip:focus-visible,
+.selection-pref-reset:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.selection-pref-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 150ms ease;
+}
+.selection-pref-reset:hover:not(:disabled) {
+  color: var(--text);
+}
+.selection-pref-textarea {
+  width: 100%;
+  min-height: 96px;
+  resize: vertical;
+  line-height: 1.6;
+}
+.selection-pref-meta {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: -4px;
+}
+.selection-pref-count {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+.selection-pref-count.is-over {
+  color: var(--negative);
+}
+.selection-pref-caution {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-raised));
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.selection-pref-caution-icon {
+  flex: none;
+  margin-top: 3px;
+  color: var(--warning);
+}
+@media (max-width: 600px) {
+  .selection-pref-reset {
+    margin-left: 0;
+  }
+}
+
+/* 设置 → 巡检与通知 → 影视服务器刷新（#373） */
+.media-server-form {
+  gap: 16px;
+}
+.media-server-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.media-server-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.media-server-group-head strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.media-server-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 10px;
+}
+@media (max-width: 680px) {
+  .media-server-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 设置 → 内置虚拟 Emby 服务 + 详情页外播直链 */
+.virtual-emby-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.virtual-emby-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.virtual-emby-badges {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.virtual-emby-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+}
+.virtual-emby-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.virtual-emby-copy-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.virtual-emby-code {
+  flex: 1;
+  min-width: 180px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.virtual-emby-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-raised));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-soft);
+}
+.virtual-emby-tips p {
+  margin: 0;
+}
+.virtual-emby-tips code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  font-size: 12px;
+}
+
+.direct-play-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.direct-play-wrap.is-compact {
+  margin-left: auto;
+}
+.direct-play-compact-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  cursor: pointer;
+  transition: background 140ms ease, transform 120ms ease;
+}
+.direct-play-compact-btn:hover {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  transform: scale(1.04);
+}
+.direct-play-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 168px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--bg-surface, var(--bg-raised));
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.direct-play-wrap.is-compact .direct-play-menu {
+  left: auto;
+  right: 0;
+}
+.direct-play-wrap.is-compact .direct-play-menu.is-align-left {
+  left: 0;
+  right: auto;
+}
+.direct-play-manual-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px 4px;
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
+.direct-play-manual-copy span {
+  font-size: 11px;
+  color: var(--text-soft);
+}
+.direct-play-manual-copy input {
+  width: 220px;
+  max-width: 72vw;
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.direct-play-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.direct-play-menu-item:hover {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+.episode-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+.episode-cell.missing-on-drive {
+  border-color: color-mix(in srgb, var(--warning) 50%, transparent);
+  background: color-mix(in srgb, var(--warning) 8%, var(--bg-raised));
+}
+.episode-cell.missing-on-drive span {
+  color: var(--warning);
+}
+
+/* Local persistent-volume external subtitles panel (show detail page) */
+.hub-subtitles {
+  position: relative;
+  z-index: 1;
+  margin: 12px 32px 8px;
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+}
+@media (max-width: 860px) {
+  .hub-subtitles {
+    margin: 12px 16px 8px;
+  }
+}
+.local-subtitles-panel > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.local-subtitles-panel > summary::-webkit-details-marker {
+  display: none;
+}
+.local-subtitles-panel > summary::after {
+  content: "▸";
+  margin-left: auto;
+  color: var(--text-faint);
+}
+.local-subtitles-panel[open] > summary::after {
+  content: "▾";
+}
+.local-subtitles-icon {
+  color: var(--accent);
+  flex: none;
+}
+.local-subtitles-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.local-subtitles-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.local-subtitles-target {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.local-subtitles-target select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 12px;
+}
+.local-subtitles-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.local-subtitles-search {
+  display: flex;
+  gap: 8px;
+}
+.local-subtitles-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.local-subtitles-search button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 12px;
+}
+.local-subtitles-hint,
+.local-subtitles-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.local-subtitles-hint a {
+  color: var(--accent);
+}
+.local-subtitles-notice {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+.local-subtitles-notice.is-ok {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text);
+}
+.local-subtitles-notice.is-error {
+  background: color-mix(in srgb, var(--danger, #e5534b) 14%, transparent);
+  color: var(--danger, #ff8078);
+}
+.local-subtitles-candidate-list,
+.local-subtitles-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.local-subtitles-candidate,
+.local-subtitle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 8px;
+  border-radius: 6px;
+}
+.local-subtitles-candidate + .local-subtitles-candidate,
+.local-subtitle-row + .local-subtitle-row {
+  border-top: 1px solid var(--divider);
+}
+.local-subtitles-candidate:hover,
+.local-subtitle-row:hover {
+  background: var(--bg-raised);
+}
+.local-subtitles-candidate-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.local-subtitles-candidate-title {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.local-subtitles-candidate-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.local-subtitles-import-btn {
+  flex: none;
+  font-size: 12px;
+}
+.local-subtitle-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.local-subtitles-ep {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-raised);
+  color: var(--text);
+}
+.local-subtitles-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
+}
+.local-subtitles-ext {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.local-subtitle-filename {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 380px;
+}
+.local-subtitle-meta {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.local-subtitle-delete {
+  border: none;
+  background: transparent;
+  color: var(--text-faint);
+  padding: 4px;
+  border-radius: 5px;
+  cursor: pointer;
+  flex: none;
+}
+.local-subtitle-delete:hover {
+  color: var(--danger, #ff8078);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
 }

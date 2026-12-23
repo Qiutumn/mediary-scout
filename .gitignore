@@ -68,3 +68,8 @@ docker-compose.override.yml
 .local/
 backups/
 private-backups/
+# Official updater dumps at the project root.
+/backups/
+
+# The updater/deploy shared lock file (scripts/deploy.sh + updater/run-update.sh).
+/.update.lock

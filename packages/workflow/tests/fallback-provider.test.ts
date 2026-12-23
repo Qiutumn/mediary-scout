@@ -113,6 +113,38 @@ describe("FallbackResourceProvider", () => {
     expect(snapshot.sourceHealth?.status).toBe("degraded");
   });
 
+  it("rescues empty primary from secondary when fallbackOnEmpty is enabled and preserves degraded provenance", async () => {
+    const emptyPrimary: ResourceProvider = {
+      search: async () => snapshotWith({ id: "local-empty", candidates: [] }),
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const provider = new FallbackResourceProvider({
+        primary: { name: "local", provider: emptyPrimary },
+        secondary: { name: "official", provider: okProvider("official") },
+        fallbackOnEmpty: true,
+      });
+      const snapshot = await provider.search({ keyword: "奥本海默" });
+      expect(snapshot.id).toBe("official");
+      expect(snapshot.candidates).toHaveLength(1);
+      expect(snapshot.sourceHealth?.status).toBe("degraded");
+      expect(snapshot.sourceHealth?.unhealthySources).toEqual(["local"]);
+      expect(warn).toHaveBeenCalled();
+
+      // When secondary is also empty or fails, returns primary's clean empty snapshot.
+      const bothEmpty = new FallbackResourceProvider({
+        primary: { name: "local", provider: emptyPrimary },
+        secondary: { name: "official", provider: deadProvider() },
+        fallbackOnEmpty: true,
+      });
+      const cleanEmpty = await bothEmpty.search({ keyword: "不存在的冷门片" });
+      expect(cleanEmpty.id).toBe("local-empty");
+      expect(cleanEmpty.candidates).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("keeps the primary's protocol_error visible after falling back (not flattened to unreachable)", async () => {
     // 「地址填错了」and「源挂了」need different remedies. A bare `catch` on the
     // fallback path would discard the cause and the UI would tell a user with a
@@ -173,5 +205,60 @@ describe("FallbackResourceProvider", () => {
     const snapshot = await provider.search({ keyword: "k" });
     expect(snapshot.id).toBe("user");
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe("FallbackResourceProvider — 失败打 warn（可观测性）", () => {
+  it("成功 fallback：primary 失败打 1 条 warn，含源名/分类/关键词/runId", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const provider = new FallbackResourceProvider({
+        primary: { name: "user", provider: deadProvider() },
+        secondary: { name: "official", provider: okProvider("official") },
+      });
+      await provider.search({ keyword: "猛攻", workflowRunId: "run-1" });
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = String(warn.mock.calls[0]![0]);
+      expect(line).toContain("user"); // 源名
+      expect(line).toContain("unreachable"); // 分类
+      expect(line).toContain("猛攻"); // 关键词
+      expect(line).toContain("run-1"); // workflowRunId
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("双源全挂：两条 warn，各自点名", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const provider = new FallbackResourceProvider({
+        primary: { name: "user", provider: deadProvider() },
+        secondary: { name: "official", provider: deadProvider() },
+      });
+      await provider.search({ keyword: "猛攻", workflowRunId: "run-1" });
+
+      expect(warn).toHaveBeenCalledTimes(2);
+      const lines = warn.mock.calls.map((c) => String(c[0]));
+      expect(lines.some((l) => l.includes("user"))).toBe(true);
+      expect(lines.some((l) => l.includes("official"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("primary 健康：不打 warn（别刷屏）", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const provider = new FallbackResourceProvider({
+        primary: { name: "user", provider: okProvider("user") },
+        secondary: { name: "official", provider: okProvider("official") },
+      });
+      await provider.search({ keyword: "k" });
+
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

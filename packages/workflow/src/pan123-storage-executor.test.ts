@@ -16,6 +16,7 @@ type Pan123ClientShape = Pick<
   | "saveShare"
   | "resolveOffline"
   | "submitOffline"
+  | "listOfflineTasks"
   | "getOfflineTask"
   | "deleteOfflineTasks"
   | "renameFile"
@@ -33,6 +34,9 @@ function fakeClient(overrides: Partial<Pan123ClientShape> = {}): Pan123ClientSha
       fileIds: ["9007199254740993002"],
     })),
     submitOffline: vi.fn<Pan123Client["submitOffline"]>(async () => "9007199254740993003"),
+    listOfflineTasks: vi.fn<Pan123Client["listOfflineTasks"]>(async (ids) =>
+      ids.map((taskId) => ({ taskId, name: "sub", status: 2, progress: 100, size: 1 })),
+    ),
     getOfflineTask: vi.fn<Pan123Client["getOfflineTask"]>(async (taskId) => ({
       taskId,
       name: "Some.Show.mkv",
@@ -451,6 +455,7 @@ describe("Pan123StorageExecutor.transfer", () => {
     expect(attempt.providerMessage).toMatch(/未出现新视频/);
   });
 });
+
 
 describe("Pan123StorageExecutor.createDirectory", () => {
   it("find-or-create reuses a same-name folder and registers it in derived scope", async () => {

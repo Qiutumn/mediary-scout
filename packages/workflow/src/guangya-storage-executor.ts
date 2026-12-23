@@ -5,9 +5,11 @@
  * only the brand-specific bits differ.
  *
  * Differences from quark:
- *  - 转存 is OFFLINE/磁力 (resolve_res → create_task → poll). This is the OPPOSITE
- *    of quark: a MAGNET works, a share link fails LOUD (GUANGYA_ONLY_MAGNET).
- *    Share-link 转存 is a phase-2 feature.
+ *  - 转存 is DUAL-path (like 123): a 磁力/ed2k goes OFFLINE (resolve_res →
+ *    create_task → poll); a 光鸭分享链 (guangyapan.com/s/<id>) is saved server-side
+ *    (get_share_access_token → get_share_page_files_list → restore_share → poll
+ *    get_task_status, real-drive verified 2026-09-24). Any other brand's share link
+ *    fails LOUD (GUANGYA_UNSUPPORTED_LINK).
  *  - 光鸭 has NO parent-walk / breadcrumb API, so the write-scope guard CANNOT walk
  *    a target's parents the way quark does (quark hops up via getFileInfo). Instead
  *    the guard is DERIVED-SCOPE: the workflow always provisions the directory chain
@@ -23,9 +25,9 @@
  */
 import type { PackageTreeFile, ResourceCandidate, TransferAttempt, TransferStatus, VerifiedFile } from "./domain.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
-import { isGuangYaAuthError } from "./guangya-client.js";
+import { isGuangYaAuthError, parseGuangYaShareUrl } from "./guangya-client.js";
 import type { GuangYaResolvedRes, GuangYaTaskStatus } from "./guangya-client.js";
-import type { StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
@@ -74,6 +76,15 @@ export interface GuangYaStorageClient {
     fileIndexes?: number[];
   }): Promise<string>;
   listTask(taskIds: string[]): Promise<GuangYaTaskStatus[]>;
+  /** 分享链转存 (optional so a magnet-only fake still type-checks; the real
+   *  GuangYaClient implements all four). A share candidate on a client without them
+   *  fails loud rather than silently falling back to offline. */
+  getShareAccessToken?(shareId: string, code: string): Promise<string>;
+  listShareFiles?(accessToken: string, parentId: string): Promise<GuangYaStorageItem[]>;
+  restoreShare?(input: { accessToken: string; fileIds: string[]; parentId: string }): Promise<string>;
+  getTaskStatus?(taskId: string): Promise<{ status: number }>;
+  getSpace?(): Promise<{ totalBytes: number; usedBytes: number } | null>;
+  getDownloadUrl?(input: { fileId: string }): Promise<DriveDownloadLink>;
 }
 
 export interface GuangYaStorageExecutorOptions {
@@ -90,14 +101,6 @@ export interface GuangYaStorageExecutorOptions {
   /** Poll caps for an offline task (overridable so tests don't sleep). */
   taskPollMaxPolls?: number;
   taskPollIntervalMs?: number;
-  /** Subtitle-landing poll caps (transferSubtitleUrl), SEPARATE from the video
-   *  task caps above — the #85 lesson, relearned live on 光鸭 2026-07-02: a
-   *  subtitle is ~100KB and lands in seconds or effectively never, so polling it
-   *  on the video window (60×3s=180s) lets a few stuck assrt fetches silently
-   *  burn ~9 minutes inside one transferSubtitle call (搏击俱乐部). Default
-   *  16×3s≈48s, mirroring the 115 subtitle window budget. */
-  subtitleTaskPollMaxPolls?: number;
-  subtitleTaskPollIntervalMs?: number;
 }
 
 interface VideoFact {
@@ -119,8 +122,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
   private readonly videoExtensions: Set<string>;
   private readonly taskPollMaxPolls: number;
   private readonly taskPollIntervalMs: number;
-  private readonly subtitleTaskPollMaxPolls: number;
-  private readonly subtitleTaskPollIntervalMs: number;
   private nextTransferNumber = 1;
 
   constructor(options: GuangYaStorageExecutorOptions) {
@@ -133,8 +134,20 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     );
     this.taskPollMaxPolls = options.taskPollMaxPolls ?? 60;
     this.taskPollIntervalMs = options.taskPollIntervalMs ?? 3000;
-    this.subtitleTaskPollMaxPolls = options.subtitleTaskPollMaxPolls ?? 16;
-    this.subtitleTaskPollIntervalMs = options.subtitleTaskPollIntervalMs ?? 3000;
+  }
+
+  async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
+    if (!this.client.getSpace) {
+      return null;
+    }
+    return this.client.getSpace();
+  }
+
+  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+    if (!this.client.getDownloadUrl) {
+      throw new Error("GUANGYA_DOWNLOAD_UNSUPPORTED: client does not implement getDownloadUrl");
+    }
+    return this.client.getDownloadUrl({ fileId: input.fileId });
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
@@ -180,32 +193,44 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     candidate: ResourceCandidate;
   }): Promise<TransferAttempt> {
     const url = stringValue(input.candidate.providerPayload["url"]);
+    const share = parseGuangYaShareUrl(url);
     const isMagnet =
-      input.candidate.type === "magnet" || url.startsWith("magnet:") || url.startsWith("ed2k:");
-    if (!isMagnet) {
+      !share && (input.candidate.type === "magnet" || url.startsWith("magnet:") || url.startsWith("ed2k:"));
+    if (!share && !isMagnet) {
       throw new Error(
-        "GUANGYA_ONLY_MAGNET: 光鸭 v1 仅支持磁力/离线候选(分享链转存留 phase 2);请改用磁力候选",
+        "GUANGYA_UNSUPPORTED_LINK: 光鸭只能转存光鸭分享链(guangyapan.com/s/…)或磁力/ed2k;其它网盘的分享链无法落到光鸭,请换候选",
       );
     }
 
     const safe = this.assertWithinWriteScope(input.directoryId, "transfer");
+    if (share) {
+      return this.transferShare({ ...input, directoryId: safe, share });
+    }
     const before = new Set((await this.listVideoFiles(safe)).map((f) => f.id));
 
     let providerMessage = "";
     try {
       const resolved = await this.client.resolveRes(url);
-      const subs = resolved.btResInfo?.subfiles ?? [];
+      const subs = flattenBtSubfiles(resolved.btResInfo?.subfiles ?? []);
+      const excluded = new Set(resolved.btResInfo?.excludeIndices ?? []);
       const videoIndexes = subs
-        .map((s, i) => ({ idx: s.fileIndex ?? i, name: s.fileName }))
-        .filter((s) => isVideoName(s.name, this.videoExtensions))
+        .map((s) => ({
+          // Protobuf JSON omits uint32 zero values (`fileIndex: 0`), so a missing/null
+          // leaf fileIndex is 0 per the official guangyapan-drive skill, never the
+          // array position `i` (which drifts when directories are flattened).
+          idx: s.fileIndex ?? 0,
+          name: s.fileName,
+        }))
+        .filter((s) => !excluded.has(s.idx) && isVideoName(s.name, this.videoExtensions))
         .map((s) => s.idx);
+      const uniqueVideoIndexes = [...new Set(videoIndexes)];
       const taskInput: Parameters<GuangYaStorageClient["createTask"]>[0] = {
         url: resolved.url || url,
         parentId: safe,
         newName: resolved.btResInfo?.fileName || "offline",
       };
-      if (videoIndexes.length) {
-        taskInput.fileIndexes = videoIndexes;
+      if (uniqueVideoIndexes.length) {
+        taskInput.fileIndexes = uniqueVideoIndexes;
       }
       const taskId = await this.client.createTask(taskInput);
       await this.pollTask(taskId);
@@ -241,94 +266,131 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     return attempt;
   }
 
-  /** Subtitle direct-link landing — the capability gate: this method existing is
-   *  what lights the whole subtitle flow up for 光鸭 (orchestrator probes
-   *  `typeof executor.transferSubtitleUrl === "function"`, zero other wiring).
-   *  Probe-verified live 2026-07-02 (assrt srt → real drive): create_task accepts
-   *  a plain http url directly (no resolve_res needed), RESPECTS newName for url
-   *  tasks (the file lands under exactly that name), and the status-2 task row
-   *  carries the landed fileId. So unlike 115 there is no before/after tree diff
-   *  or basename matching — the task's own fileId IS the materialized file. We
-   *  still confirm that fileId is really present in the target directory before
-   *  reporting success (never trust a task row over the directory itself).
-   *  光鸭 has no task-cancel endpoint in our client, so a timed-out task is
-   *  reported as a soft no_target_change (failed is reserved for hard provider
-   *  errors) and may still land late — the same soft late-landing semantics 115
-   *  accepts when its unambiguous-cancel guard skips. */
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
+  /** 光鸭分享链 → our directory: token → list the share root → restore EVERY root
+   *  item (a folder restores whole) → poll the restore task → reread the target.
+   *  A share that is PROVEN unusable fails LOUD as a `failed` attempt so the agent
+   *  switches candidates at once (dead 201, malformed 112/200, unlistable — the empty
+   *  list half the real PanSou links return — or a task that reports a non-running
+   *  failure status). A restore still RUNNING when the poll window ends is NOT dead:
+   *  there is no cancel call and it may land later, so it comes back as
+   *  `no_target_change` (GUANGYA_RESTORE_TIMEOUT) — transferUntilLanded stops on
+   *  that instead of restoring the next share and double-landing the film. Auth
+   *  errors are rethrown so the worker freezes the drive. */
+  private async transferShare(input: {
     workflowRunId: string;
+    directoryId: string;
+    candidate: ResourceCandidate;
+    share: { shareId: string; code: string };
   }): Promise<TransferAttempt> {
-    // Boundary validation mirrors the 115 executor: the filename comes from an
-    // EXTERNAL provider (assrt) and doubles as 光鸭's newName — a path-y name
-    // would pollute the candidateId AND the landing name. Soft failure (attempt,
-    // not throw); consume a counter slot so ids stay unique.
-    if (/[\\/]/.test(input.filename)) {
-      const invalidAttemptNumber = this.nextTransferNumber;
-      this.nextTransferNumber += 1;
-      return {
-        id: `${input.workflowRunId}_subtitle_${invalidAttemptNumber}`,
-        workflowRunId: input.workflowRunId,
-        candidateId: `subtitle:invalid_name_${invalidAttemptNumber}`,
-        status: "failed",
-        providerMessage:
-          "SUBTITLE_INVALID_FILENAME: filename must be a bare name without path separators (路径分隔符)",
-        materializedFileIds: [],
-      };
-    }
-    const safe = this.assertWithinWriteScope(input.directoryId, "transfer subtitle");
-    const attemptNumber = this.nextTransferNumber;
-    this.nextTransferNumber += 1;
-    const candidateId = `subtitle:${input.filename}`;
-
-    // Status semantics mirror the 115 subtitle path: `failed` is reserved for a
-    // HARD provider error (create_task rejected, API error); a task that was
-    // accepted but produced nothing in the target within the window is the soft
-    // `no_target_change` — the same distinction transfer() draws.
-    let hardErrorMessage = "";
-    let softMissMessage = "";
-    let materializedFileIds: string[] = [];
+    const { client } = this;
+    const before = new Set((await this.listVideoFiles(input.directoryId)).map((f) => f.id));
+    let providerMessage = "";
+    let pendingMessage = "";
+    let acceptedTaskId = "";
+    let submitted = false;
     try {
-      const taskId = await this.client.createTask({
-        url: input.url,
-        parentId: safe,
-        newName: input.filename,
-      });
-      const landedFileId = await this.pollTaskForFileId(
-        taskId,
-        this.subtitleTaskPollMaxPolls,
-        this.subtitleTaskPollIntervalMs,
-      );
-      if (!landedFileId) {
-        softMissMessage = "SUBTITLE_NOT_LANDED: 离线任务在轮询窗口内未落盘(任务可能迟到,不等)";
-      } else if ((await this.client.listFiles(safe)).some((item) => idOf(item) === landedFileId)) {
-        materializedFileIds = [landedFileId];
-      } else {
-        softMissMessage = "SUBTITLE_NOT_LANDED: 任务报告完成但 fileId 不在目标目录";
+      if (!client.getShareAccessToken || !client.listShareFiles || !client.restoreShare || !client.getTaskStatus) {
+        throw new Error("GUANGYA_SHARE_UNSUPPORTED: client has no share-transfer methods");
+      }
+      // PanSou's password field wins over one embedded in the url (same as 夸克/天翼/123).
+      const code = stringValue(input.candidate.providerPayload["password"]) || input.share.code;
+      const accessToken = await client.getShareAccessToken(input.share.shareId, code);
+      const rootItems = await client.listShareFiles(accessToken, "");
+      const fileIds = rootItems.map((item) => idOf(item)).filter((id): id is string => Boolean(id));
+      if (fileIds.length === 0) {
+        throw new Error(
+          "GUANGYA_SHARE_EMPTY: 分享当前没有可见文件(光鸭新创建的分享需后台完成分享审核后才可见,或已被限制),无法转存,请换候选",
+        );
+      }
+      // The submit itself can fail in TRANSIT (timeout / reset) after the server took it:
+      // from that moment on the outcome is unknown, so it is treated like an accepted task.
+      submitted = true;
+      const taskId = await client.restoreShare({ accessToken, fileIds, parentId: input.directoryId });
+      // From here the server-side task EXISTS and may land whatever happens next, so
+      // a polling error is not proof of failure — it is pending, like a timeout.
+      acceptedTaskId = taskId;
+      let done = false;
+      for (let poll = 0; poll < this.taskPollMaxPolls; poll += 1) {
+        const { status } = await client.getTaskStatus(taskId);
+        if (status === 2) {
+          done = true;
+          break;
+        }
+        if (status !== 1) {
+          throw new Error(`GUANGYA_RESTORE_FAILED: task ${taskId} status=${status}`);
+        }
+        // No sleep after the LAST poll — the window ends at the last answer, not later.
+        if (poll < this.taskPollMaxPolls - 1) {
+          await new Promise((resolve) => setTimeout(resolve, this.taskPollIntervalMs));
+        }
+      }
+      if (!done) {
+        // Still running, not dead: there is no cancel call, so it may land later.
+        // Reported as no_target_change (below) so transferUntilLanded STOPS here and
+        // the agent rereads staging, instead of restoring the next share and
+        // double-landing the film when this one finishes.
+        pendingMessage = `GUANGYA_RESTORE_TIMEOUT: 转存任务 ${taskId} 在 ${this.taskPollMaxPolls} 次轮询内未完成(仍在进行,可能稍后落盘;先 inspectStaging 再决定)`;
       }
     } catch (error) {
-      // Auth failures must surface so the worker freezes the drive — never absorbed.
       if (isGuangYaAuthError(error)) {
         throw error;
       }
-      hardErrorMessage = error instanceof Error ? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
+      // A real server answer (GUANGYA_API_FAILED = a business code; RESTORE_FAILED = a
+      // terminal task status; RESTORE_SHARE_FAILED = a success envelope with no taskId,
+      // so no task exists to land) is a settled failure. Anything else once the restore was
+      // SUBMITTED — a transport error on the submit or while polling — leaves a task
+      // that may still land: pending, so transferUntilLanded stops.
+      const settled = ["GUANGYA_RESTORE_FAILED", "GUANGYA_RESTORE_SHARE_FAILED", "GUANGYA_API_FAILED"].some((prefix) =>
+        message.startsWith(prefix),
+      );
+      if (submitted && !settled) {
+        pendingMessage = `GUANGYA_RESTORE_PENDING: 转存${acceptedTaskId ? `任务 ${acceptedTaskId} ` : ""}已提交,之后出错(${message.slice(0, 120)}),可能仍在进行;先 inspectStaging 再决定`;
+      } else {
+        providerMessage = message;
+      }
     }
 
-    const status: TransferStatus = hardErrorMessage
+    // The landing reread must not throw past a restore that may have landed: an
+    // unreadable target after a submit is pending (reread next), not a crash.
+    let after: VerifiedFile[];
+    try {
+      after = await this.listVideoFiles(input.directoryId);
+    } catch (error) {
+      if (isGuangYaAuthError(error)) throw error;
+      after = [];
+      if (submitted && !providerMessage) {
+        pendingMessage ||= `GUANGYA_RESTORE_PENDING: 转存已提交,但回读目标目录失败(${error instanceof Error ? error.message.slice(0, 120) : String(error)});先 inspectStaging 再决定`;
+      } else if (!providerMessage) {
+        providerMessage = error instanceof Error ? error.message : String(error);
+      }
+    }
+    const materializedFileIds = after.filter((f) => !before.has(f.id)).map((f) => f.id);
+    // Only a still-RUNNING restore is pending (no_target_change → transferUntilLanded
+    // stops and the agent rereads). A restore that COMPLETED without a new video is
+    // settled: the share is alive but holds no film (zip / images) — a failed attempt
+    // so the next ranked share is tried. Not a dead link (see deadLinkReason).
+    if (!providerMessage && !pendingMessage && materializedFileIds.length === 0) {
+      providerMessage = "GUANGYA_SHARE_NO_VIDEO: 分享转存完成,但目标目录没有新视频(分享里可能只有压缩包/图片)";
+    }
+    const status: TransferStatus = providerMessage
       ? "failed"
       : materializedFileIds.length > 0
         ? "succeeded"
         : "no_target_change";
-    return {
-      id: `${input.workflowRunId}_subtitle_${attemptNumber}`,
+    const attempt: TransferAttempt = {
+      id: `${input.workflowRunId}_transfer_${this.nextTransferNumber}`,
       workflowRunId: input.workflowRunId,
-      candidateId,
+      candidateId: input.candidate.id,
       status,
-      providerMessage: hardErrorMessage || softMissMessage,
+      // A PARTIAL landing of a still-running restore is "succeeded" (so no second share
+      // is tried) but keeps the pending note: more files may still arrive — the agent
+      // should reread staging before it moves / marks.
+      providerMessage: providerMessage || pendingMessage,
       materializedFileIds,
     };
+    this.nextTransferNumber += 1;
+    return attempt;
   }
 
   async flattenDirectory(directoryId: string): Promise<{ moved: string[]; removed: string[] }> {
@@ -472,6 +534,25 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     }
     const safeTargetId = this.assertWithinWriteScope(input.targetDirectoryId, "move files into");
     await this.client.moveFiles(input.fileIds, safeTargetId);
+    const wanted = new Set(input.fileIds);
+    const maxPolls = 5;
+    for (let poll = 0; poll < maxPolls; poll += 1) {
+      try {
+        const items = await this.client.listFiles(safeTargetId);
+        const present = new Set(items.map((item) => idOf(item)));
+        if ([...wanted].every((id) => present.has(id))) {
+          break;
+        }
+      } catch {
+        // Ignore transient list errors during post-move settle polling
+      }
+      if (poll + 1 < maxPolls) {
+        const delayMs = Math.min(400, this.taskPollIntervalMs);
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+      }
+    }
     return { moved: input.fileIds };
   }
 
@@ -695,6 +776,26 @@ function sizeOf(item: GuangYaStorageItem): number {
 function isVideoName(name: string, videoExtensions: Set<string>): boolean {
   const lower = name.toLowerCase();
   return [...videoExtensions].some((ext) => lower.endsWith(ext));
+}
+
+function flattenBtSubfiles(
+  subfiles: NonNullable<GuangYaResolvedRes["btResInfo"]>["subfiles"],
+  depth = 1,
+): NonNullable<GuangYaResolvedRes["btResInfo"]>["subfiles"] {
+  if (depth > MAX_RECURSIVE_COLLECT_DEPTH) {
+    return [];
+  }
+  const leaves: NonNullable<GuangYaResolvedRes["btResInfo"]>["subfiles"] = [];
+  for (const item of subfiles) {
+    if (item.isDir || (item.subfiles && item.subfiles.length > 0)) {
+      if (item.subfiles) {
+        leaves.push(...flattenBtSubfiles(item.subfiles, depth + 1));
+      }
+      continue;
+    }
+    leaves.push(item);
+  }
+  return leaves;
 }
 
 function normalizeId(directoryId: string): string {

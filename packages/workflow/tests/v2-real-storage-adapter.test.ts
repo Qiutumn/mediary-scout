@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { RealStorageV2 } from "../src/acquisition-v2/real-storage-adapter.js";
 import { CandidateRegistry } from "../src/acquisition-v2/candidate-registry.js";
+import { GuangYaAuthError } from "../src/guangya-client.js";
+import { Pan115AuthError } from "../src/pan115-cookie-client.js";
 import type { StorageExecutor, UnparsedVideoFile } from "../src/ports.js";
 import type { PackageTreeFile, ResourceCandidate, TransferAttempt, VerifiedFile } from "../src/domain.js";
 
@@ -21,7 +23,29 @@ class RecordingExecutor implements StorageExecutor {
   transfers: Array<{ workflowRunId: string; directoryId: string; candidateId: string }> = [];
   deletes: Array<{ directoryId: string; fileIds: string[] }> = [];
   removed: string[] = [];
-  constructor(private readonly opts: { status?: TransferAttempt["status"]; message?: string; tree?: PackageTreeFile[]; removeOk?: boolean } = {}) {}
+  subtitleSingleCalls: string[] = [];
+  subtitleBatchCalls: Array<{ files: string[]; directoryId: string; workflowRunId: string }> = [];
+  /** Present only when opts.subtitleBatch — TS optional METHODS can't be made
+   *  per-instance, so it's a property the constructor installs (115 has it, 光鸭 doesn't). */
+  transferSubtitleUrls?: (input: { files: Array<{ url: string; filename: string }>; directoryId: string; workflowRunId: string }) => Promise<TransferAttempt[]>;
+  constructor(private readonly opts: { status?: TransferAttempt["status"]; message?: string; tree?: PackageTreeFile[]; removeOk?: boolean; subtitleBatch?: boolean; subtitleFail?: (filename: string) => string | null } = {}) {
+    if (opts.subtitleBatch) {
+      this.transferSubtitleUrls = async (input) => {
+        this.subtitleBatchCalls.push({ files: input.files.map((f) => f.filename), directoryId: input.directoryId, workflowRunId: input.workflowRunId });
+        return input.files.map((file, index) => {
+          const failure = this.opts.subtitleFail?.(file.filename) ?? null;
+          return {
+            id: `${input.workflowRunId}_subtitle_${index + 1}`,
+            workflowRunId: input.workflowRunId,
+            candidateId: `subtitle:${file.filename}`,
+            status: failure === null ? ("succeeded" as const) : ("no_target_change" as const),
+            providerMessage: failure ?? "",
+            materializedFileIds: failure === null ? [`sub_${file.filename}`] : [],
+          };
+        });
+      };
+    }
+  }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
     return `dir_${input.name}`;
@@ -65,13 +89,15 @@ class RecordingExecutor implements StorageExecutor {
   }
   async renameFile(): Promise<void> {}
   async transferSubtitleUrl(input: { url: string; filename: string; directoryId: string; workflowRunId: string }): Promise<TransferAttempt> {
+    this.subtitleSingleCalls.push(input.filename);
+    const failure = this.opts.subtitleFail?.(input.filename) ?? null;
     return {
-      id: `${input.workflowRunId}_subtitle_1`,
+      id: `${input.workflowRunId}_subtitle_${this.subtitleSingleCalls.length}`,
       workflowRunId: input.workflowRunId,
       candidateId: `subtitle:${input.filename}`,
-      status: "succeeded",
-      providerMessage: "",
-      materializedFileIds: ["sub_f1"],
+      status: failure === null ? "succeeded" : "failed",
+      providerMessage: failure ?? "",
+      materializedFileIds: failure === null ? [`sub_${input.filename}`] : [],
     };
   }
   async flattenDirectory(): Promise<{ moved: string[]; removed: string[] }> {
@@ -95,6 +121,38 @@ function adapter(executor: StorageExecutor, registry = new CandidateRegistry(), 
     registry,
   };
 }
+
+describe("RealStorageV2.candidateLinkKind — every fail-loud share brand", () => {
+  // This gate decides whether transferUntilLanded will accept a candidate at all
+  // (SANDBOX_TRANSFER_UNTIL_LANDED_REQUIRES_SHARE_LINK). Forgetting a brand here
+  // silently kills the movie path for it even though the executor can transfer
+  // it — exactly the UC gap caught by review on 2026-10-23.
+  const cases: Array<[string, string]> = [
+    ["115", "https://115.com/s/abc"],
+    ["quark", "https://pan.quark.cn/s/abc123"],
+    ["uc", "https://drive.uc.cn/s/ad26437c945f4"],
+    ["tianyi", "https://cloud.189.cn/t/abc"],
+    ["123", "https://www.123pan.com/s/abc-def"],
+    ["guangya", "https://guangyapan.com/s/abc"],
+  ];
+  for (const [label, url] of cases) {
+    it(`classifies a ${label} share link as "share"`, () => {
+      const registry = new CandidateRegistry();
+      const { storage } = adapter(new RecordingExecutor(), registry);
+      registry.record({ ...candidate("c"), type: label as ResourceCandidate["type"], providerPayload: { url } });
+      expect(storage.candidateLinkKind("c")).toBe("share");
+    });
+  }
+
+  it("still answers magnet / unknown for non-share links", () => {
+    const registry = new CandidateRegistry();
+    const { storage } = adapter(new RecordingExecutor(), registry);
+    registry.record({ ...candidate("m"), type: "magnet", providerPayload: { url: "magnet:?xt=urn:btih:abc" } });
+    registry.record({ ...candidate("u"), type: "quark", providerPayload: { url: "https://example.com/nope" } });
+    expect(storage.candidateLinkKind("m")).toBe("magnet");
+    expect(storage.candidateLinkKind("u")).toBe("unknown");
+  });
+});
 
 describe("RealStorageV2 — StorageExecutor → StorageV2 adapter", () => {
   it("transfers a registry candidate via the executor with the run id and maps success", async () => {
@@ -172,29 +230,6 @@ describe("RealStorageV2 — StorageExecutor → StorageV2 adapter", () => {
     expect(executor.deletes).toEqual([{ directoryId: "season", fileIds: ["f1"] }]);
   });
 
-  it("keeps subtitle transfers OUT of attempts() so they can't fail snapshot persistence validation", async () => {
-    // A subtitle transfer's synthetic `subtitle:<filename>` candidateId belongs to no
-    // resource snapshot; validateWorkflowRunSnapshot rejects any persisted transferAttempt
-    // whose candidateId is not in a snapshot. So subtitle attempts must NOT enter attempts()
-    // (the persisted video-candidate trace) — otherwise a subtitle would abort the whole
-    // run's save after the video already landed.
-    const executor = new RecordingExecutor();
-    const { storage, registry } = adapter(executor);
-    registry.record(candidate("cand"));
-
-    await storage.transferCandidate({ candidateId: "cand", intoDirectoryId: "staging" });
-    await storage.transferSubtitleUrl({
-      url: "http://file0.assrt.net/onthefly/1/Show.S01E01.ass",
-      filename: "Show.S01E01.ass",
-      intoDirectoryId: "staging",
-    });
-
-    const attempts = storage.attempts();
-    expect(attempts).toHaveLength(1); // only the video transfer, not the subtitle
-    expect(attempts[0]!.candidateId).toBe("cand");
-    expect(attempts.some((a) => a.candidateId.startsWith("subtitle:"))).toBe(false);
-  });
-
   it("classifies candidate link kind from the recorded url (fail-loud share brand / magnet / unknown)", async () => {
     const { storage, registry } = adapter(new RecordingExecutor());
     // every 转存分享 brand (fail-loud) → "share"
@@ -205,11 +240,13 @@ describe("RealStorageV2 — StorageExecutor → StorageV2 adapter", () => {
     registry.record({ ...candidate("stianyi_web"), type: "tianyi", providerPayload: { url: "https://cloud.189.cn/web/share?code=AbCd12&pwd=1234" } });
     registry.record({ ...candidate("s123"), type: "123", providerPayload: { url: "https://www.123pan.com/s/abc-1?pwd=x8fd" } });
     registry.record({ ...candidate("s123_mirror"), type: "123", providerPayload: { url: "https://123684.com/s/Kd9-TvBq?password=1234" } });
+    // 光鸭分享链 fails loud too (201 分享已失效 / GUANGYA_SHARE_EMPTY come back at once).
+    registry.record({ ...candidate("sguangya"), type: "guangya", providerPayload: { url: "https://www.guangyapan.com/s/1947864096514232347_amtV6IXLP9l33m6z" } });
     // silent-fail magnet and unrecognized hosts stay out
     registry.record({ ...candidate("mag"), type: "magnet", providerPayload: { url: "magnet:?xt=urn:btih:deadbeef" } });
     registry.record({ ...candidate("weird"), providerPayload: { url: "https://pan.baidu.com/s/1abcDEF" } });
 
-    for (const id of ["s115", "s115b", "squark", "stianyi", "stianyi_web", "s123", "s123_mirror"]) {
+    for (const id of ["s115", "s115b", "squark", "stianyi", "stianyi_web", "s123", "s123_mirror", "sguangya"]) {
       expect(storage.candidateLinkKind(id)).toBe("share");
     }
     expect(storage.candidateLinkKind("mag")).toBe("magnet");
@@ -268,5 +305,34 @@ describe("RealStorageV2 — StorageExecutor → StorageV2 adapter", () => {
 
       expect(store.recorded).toEqual([]);
     });
+  });
+});
+
+
+describe("RealStorageV2 — 光鸭 share dead-links are recorded softly", () => {
+  it("a proven-dead 光鸭 share is recorded with the 14-day soft TTL; a pending timeout is not", async () => {
+    const recorded: Array<Record<string, unknown>> = [];
+    const deadLinkStore = { recordDeadLink: async (input: Record<string, unknown>) => { recorded.push(input); }, listDeadLinkKeys: async () => [] };
+    const { CandidateRegistry } = await import("../src/acquisition-v2/candidate-registry.js");
+    const { RealStorageV2 } = await import("../src/acquisition-v2/real-storage-adapter.js");
+    const { GUANGYA_DEAD_LINK_TTL_MS } = await import("../src/acquisition-v2/dead-links.js");
+    const registry = new CandidateRegistry();
+    const url = "https://www.guangyapan.com/s/1945376531793305622_aeWnPia0Twth-NLu";
+    registry.record({ id: "dead", snapshotId: "s", index: 0, title: "t", type: "guangya", source: "pansou", providerPayload: { url } });
+    registry.record({ id: "slow", snapshotId: "s", index: 1, title: "t", type: "guangya", source: "pansou", providerPayload: { url: `${url}2` } });
+    const outcomes: Record<string, { status: string; providerMessage: string }> = {
+      dead: { status: "failed", providerMessage: "GUANGYA_API_FAILED: /userres/v1/get_share_access_token status=200 msg=分享已失效" },
+      slow: { status: "no_target_change", providerMessage: "GUANGYA_RESTORE_TIMEOUT: 转存任务 t 在 60 次轮询内未完成" },
+    };
+    const executor = {
+      transfer: async ({ candidate }: { candidate: { id: string } }) => ({ id: "a", workflowRunId: "r", candidateId: candidate.id, materializedFileIds: [], ...outcomes[candidate.id]! }),
+      listTree: async () => [],
+    } as never;
+    const storage = new RealStorageV2({ executor, registry, workflowRunId: "r", deadLinkStore: deadLinkStore as never });
+    await storage.transferCandidate({ candidateId: "dead", intoDirectoryId: "d" });
+    await storage.transferCandidate({ candidateId: "slow", intoDirectoryId: "d" });
+    expect(recorded).toEqual([
+      expect.objectContaining({ key: "guangya:1945376531793305622_aeWnPia0Twth-NLu", kind: "guangya", permanent: false, ttlMs: GUANGYA_DEAD_LINK_TTL_MS }),
+    ]);
   });
 });

@@ -6,7 +6,8 @@ import type {
   VerifiedFile,
 } from "./domain.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
-import type { StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import { isPan115AuthError } from "./pan115-cookie-client.js";
+import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
 
 /**
  * Depth bound for the recursive video collectors, matching listTree's default.
@@ -43,6 +44,32 @@ const DEFAULT_PAN115_RISK_PATTERNS = [
 ];
 
 type Pan115Operation = keyof Pan115StorageApi;
+
+/** Operations that INGEST new content into the drive (a share receive / an
+ *  offline task). These are the calls a transfer reserve refuses first — see
+ *  Pan115ApiGuardOptions.transferReserveCalls. Everything else (listing, moving,
+ *  deleting, renaming, folder creation, offline-task cleanup) is what a run needs
+ *  to WRAP UP, and keeps running to the hard limit. */
+const PAN115_TRANSFER_OPERATIONS: ReadonlySet<Pan115Operation> = new Set<Pan115Operation>([
+  "receiveShare",
+  "addOfflineTask",
+]);
+
+/** Calls held back from transfers so the wrap-up (inspectStaging + moveToSeason /
+ *  flattenMovie + discardStaging) always fits: default hard 300 → transfers stop
+ *  at 260 while the agent's other calls run to the agent wall. Sits ABOVE the
+ *  agent's soft nudge so the agent is warned first. One wrap-up pass on a 3-pack
+ *  staging costs ~15–20 calls (2026-09-20 LIAR GAME run d98dc4ca: a 22-file
+ *  subtitle package spent 260 calls in ONE step, the wrap-up then hit the hard
+ *  limit and 15 episodes stayed in staging); 40 fits one pass and a half. */
+export const PAN115_TRANSFER_RESERVE_CALLS = 40;
+
+/** Calls the agent cannot spend, kept for the harness backstop. removeDirectory
+ *  is getDirectoryInfo + deleteItems and the read-back is one listItems (3).
+ *  5 leaves a little slack. 2026-09-27: nine leftover staging dirs on the 115
+ *  drive had no staging_leaked event — every run had spent 300/300, so discard,
+ *  removeDirectory and the read-back were all refused and the failure was swallowed. */
+export const PAN115_HARNESS_RESERVE_CALLS = 5;
 
 export interface Pan115Item {
   id?: string | number;
@@ -101,6 +128,8 @@ export interface Pan115StorageApi {
   moveItems(input: { fileIds: string[]; targetDirectoryId: string }): Promise<Pan115ActionResult>;
   deleteItems(input: { fileIds: string[] }): Promise<Pan115ActionResult>;
   renameFile(input: { fileId: string; newName: string }): Promise<Pan115ActionResult>;
+  getSpace?(): Promise<{ totalBytes: number; usedBytes: number } | null>;
+  getDownloadUrl?(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink>;
 }
 
 export interface Storage115ExecutorOptions {
@@ -116,17 +145,6 @@ export interface Storage115ExecutorOptions {
   offlineMaterializeAttempts?: number;
   /** Delay between offline-task materialization checks (ms). */
   offlineMaterializePollMs?: number;
-  /** Subtitle-landing window (transferSubtitleUrl). Separate from the video
-   *  window: that one only confirms a 秒传 cache hit (~8s), while a subtitle is
-   *  a REAL server-side HTTP fetch whose queue latency varies — live e2e
-   *  (2026-07-02, The Matrix) measured landings at ~20s and ~60s.
-   *  Timing semantics: the first poll is immediate; sleeps happen only BETWEEN
-   *  polls, so the effective wait ≈ (attempts - 1) × pollMs plus listTree time
-   *  (defaults 8 & 6000ms → ~42s of sleeps). Worst-case listTree count is
-   *  1 + attempts (the before/after-diff snapshot + each poll), so attempts
-   *  bounds the 115 API spend per file. */
-  subtitleMaterializeAttempts?: number;
-  subtitleMaterializePollMs?: number;
   /** Injectable sleep (tests pass a fast/no-op). */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -140,8 +158,6 @@ export interface ProtectedStorage115ExecutorOptions {
   videoExtensions?: string[];
   offlineMaterializeAttempts?: number;
   offlineMaterializePollMs?: number;
-  subtitleMaterializeAttempts?: number;
-  subtitleMaterializePollMs?: number;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -163,6 +179,18 @@ export interface Pan115ApiGuardEvent {
 export interface Pan115ApiGuardOptions {
   minDelayMs?: number;
   maxCallsPerOperation?: number;
+  /** Calls held back from TRANSFER-class operations (receiveShare / addOfflineTask):
+   *  they are refused once callCount reaches maxCallsPerOperation − this value,
+   *  while every other operation keeps running to the agent wall — so a run that
+   *  spent its budget on transfers can still move landed files into their season
+   *  and discard staging. Default 0 = no tiering (a plain hard cap). */
+  transferReserveCalls?: number;
+  /** Calls held back from the AGENT for the harness backstop (withStagingCleanup).
+   *  Normal calls are refused once callCount reaches maxCallsPerOperation − this
+   *  value; calls inside withCleanupBudget may use them up to the hard limit.
+   *  Default 0. Production factories set PAN115_HARNESS_RESERVE_CALLS. Independent
+   *  of transferReserveCalls: transfers still stop at hard − transfer reserve. */
+  harnessReserveCalls?: number;
   maxListItemsPerResponse?: number;
   riskMessagePatterns?: RegExp[];
   now?: () => number;
@@ -180,6 +208,8 @@ export class Pan115RiskControlError extends Error {
 export class Pan115ApiGuard {
   private readonly minDelayMs: number;
   private readonly maxCallsPerOperation: number;
+  private readonly transferReserveCalls: number;
+  private readonly harnessReserveCalls: number;
   private readonly maxListItemsPerResponse: number;
   private readonly riskMessagePatterns: RegExp[];
   private readonly now: () => number;
@@ -187,11 +217,14 @@ export class Pan115ApiGuard {
   private readonly onEvent: (event: Pan115ApiGuardEvent) => void;
   private lastCallAt: number | null = null;
   private callCount = 0;
+  private cleanupDepth = 0;
   private circuitOpenReason: string | null = null;
 
   constructor(options: Pan115ApiGuardOptions = {}) {
     this.minDelayMs = options.minDelayMs ?? 0;
     this.maxCallsPerOperation = options.maxCallsPerOperation ?? 80;
+    this.transferReserveCalls = Math.max(0, options.transferReserveCalls ?? 0);
+    this.harnessReserveCalls = Math.max(0, options.harnessReserveCalls ?? 0);
     // Matches the client's paginated stitch cap (DEFAULT_MAX_LIST_TOTAL=1000): the
     // client refuses dirs bigger than that, so a result above it is a real anomaly.
     this.maxListItemsPerResponse = options.maxListItemsPerResponse ?? 1000;
@@ -206,12 +239,54 @@ export class Pan115ApiGuard {
     return this.callCount;
   }
 
-  /** The HARD call budget: checked BEFORE each call, the guard refuses (throws
-   *  Pan115RiskControlError) the next call once callCount has reached this value.
-   *  Surfaced so the agent loop can derive its SOFT-warning threshold from the
-   *  actually-configured limit instead of hardcoding a number. */
+  /** The agent-facing call budget: hard limit minus the harness cleanup reserve,
+   *  clamped into [0, hard]. The guard refuses a normal call once callCount has
+   *  reached this. Surfaced so the agent loop's SOFT warning is derived from the
+   *  wall the agent can actually hit, not the calls kept for the backstop. */
   callBudget(): number {
-    return this.maxCallsPerOperation;
+    return this.agentCallLimit();
+  }
+
+  /** The TRANSFER call budget: receiveShare / addOfflineTask are refused once
+   *  callCount reaches this (hard limit minus the wrap-up reserve, and never past
+   *  the agent wall). Equals callBudget() when no transfer reserve is configured. */
+  transferCallBudget(): number {
+    // Clamped into [0, agent wall]: a reserve at or above the hard limit leaves no
+    // room for transfers, and a transfer must never be allowed where the agent
+    // wall (or the hard cap) would refuse it.
+    return Math.min(this.rawTransferLimit(), this.agentCallLimit());
+  }
+
+  /** Let the harness backstop spend the reserve the agent was refused, up to the
+   *  real hard limit. Nested scopes stay inside the reserve. */
+  async withCleanupBudget<T>(fn: () => Promise<T>): Promise<T> {
+    this.cleanupDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      this.cleanupDepth -= 1;
+    }
+  }
+
+  private agentCallLimit(): number {
+    return Math.min(
+      this.maxCallsPerOperation,
+      Math.max(0, this.maxCallsPerOperation - this.harnessReserveCalls),
+    );
+  }
+
+  private rawTransferLimit(): number {
+    return Math.min(
+      this.maxCallsPerOperation,
+      Math.max(0, this.maxCallsPerOperation - this.transferReserveCalls),
+    );
+  }
+
+  /** Fail fast on the transfer line BEFORE a caller spends preparatory calls
+   *  (write-scope check, before-snapshot) it would only waste: same check and same
+   *  message assertBudget applies right before the ingest call itself. */
+  assertTransferBudget(operation: "receiveShare" | "addOfflineTask"): void {
+    this.assertBudget(operation);
   }
 
   async run<T>(operation: Pan115Operation, call: () => Promise<T>): Promise<T> {
@@ -265,11 +340,39 @@ export class Pan115ApiGuard {
   }
 
   private assertBudget(operation: Pan115Operation): void {
-    if (this.callCount < this.maxCallsPerOperation) {
+    const hard = this.maxCallsPerOperation;
+    const agentLimit = this.agentCallLimit();
+    const transferLine = this.rawTransferLimit();
+    const inCleanup = this.cleanupDepth > 0;
+    const limit = inCleanup
+      ? hard
+      : PAN115_TRANSFER_OPERATIONS.has(operation)
+        ? Math.min(transferLine, agentLimit)
+        : agentLimit;
+    if (this.callCount < limit) {
       return;
     }
-    const message = `PAN115_RATE_LIMIT: API call budget exhausted before ${operation}; ` +
-      `maxCallsPerOperation=${this.maxCallsPerOperation}`;
+    // A transfer refused inside the transfer-reserve zone gets a message that says
+    // what the remaining calls are FOR — the agent reads it as tool output and must
+    // switch to wrapping up, not retry. A normal call refused at the agent wall
+    // (the harness reserve) is a plain budget exhaustion: those last calls are not
+    // the agent's. Neither refusal is counted nor opens the circuit. The branch
+    // keys on STATE: once callCount has reached the agent wall there are no wrap-up
+    // calls left for the agent, so promising a reserve would be a lie. Inside the
+    // cleanup scope the wall is the real hard limit.
+    const transferReserveRefusal =
+      !inCleanup &&
+      PAN115_TRANSFER_OPERATIONS.has(operation) &&
+      this.callCount < hard &&
+      this.callCount < agentLimit;
+    const remaining = Math.max(0, agentLimit - this.callCount);
+    const message = transferReserveRefusal
+      ? `PAN115_RATE_LIMIT: transfer budget exhausted before ${operation}; ` +
+        `${this.callCount} of maxCallsPerOperation=${hard} calls spent, ` +
+        `transfers stop at ${transferLine} and the remaining ${remaining} calls are reserved for wrap-up ` +
+        `(moveToSeason / flattenMovie / discardStaging / finish) — do not transfer again, wrap up now`
+      : `PAN115_RATE_LIMIT: API call budget exhausted before ${operation}; ` +
+        `maxCallsPerOperation=${inCleanup ? hard : agentLimit}`;
     this.onEvent({
       kind: "budget_exhausted",
       operation,
@@ -338,8 +441,6 @@ export class Storage115Executor implements StorageExecutor {
   private readonly apiGuard: Pan115ApiGuard;
   private readonly offlineMaterializeAttempts: number;
   private readonly offlineMaterializePollMs: number;
-  private readonly subtitleMaterializeAttempts: number;
-  private readonly subtitleMaterializePollMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private nextTransferNumber = 1;
 
@@ -361,14 +462,6 @@ export class Storage115Executor implements StorageExecutor {
     // span, 115 has no cached copy and the caller switches candidates.
     this.offlineMaterializeAttempts = options.offlineMaterializeAttempts ?? 4;
     this.offlineMaterializePollMs = options.offlineMaterializePollMs ?? 2000;
-    // Subtitles are NOT 秒传 confirmations — they are real server-side HTTP
-    // fetches with queue latency. Live e2e (The Matrix, 2026-07-02) measured
-    // one landing at ~20s and one at ~60s (the 8s video window mis-judged it
-    // no_target_change and the file dropped in late). 8 attempts sleep only
-    // BETWEEN polls (7 gaps × 6s ≈ 42s + listing time) — covers the common
-    // case while bounding poll cost (each poll = one depth-2 listTree).
-    this.subtitleMaterializeAttempts = options.subtitleMaterializeAttempts ?? 8;
-    this.subtitleMaterializePollMs = options.subtitleMaterializePollMs ?? 6000;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -378,10 +471,40 @@ export class Storage115Executor implements StorageExecutor {
     return this.apiGuard.callsSpent();
   }
 
-  /** The configured HARD call budget — the agent loop derives its SOFT-warning
-   *  threshold from this so the two stay consistent when the limit is overridden. */
+  /** The agent-facing call budget (hard limit minus the harness cleanup reserve).
+   *  The agent loop derives its SOFT warning from this, so the nudge lands before
+   *  the wall the agent can hit. */
   apiCallBudget(): number {
     return this.apiGuard.callBudget();
+  }
+
+  /** Spend the harness cleanup reserve. withStagingCleanup wraps its removal and
+   *  read-back in this so they still run after the agent has been cut off. */
+  async withCleanupBudget<T>(fn: () => Promise<T>): Promise<T> {
+    return this.apiGuard.withCleanupBudget(fn);
+  }
+
+  /** The TRANSFER call budget (hard limit minus the wrap-up reserve): where
+   *  receiveShare / addOfflineTask start being refused. Also the executor's own
+   *  stop line for subtitle landing polls — polling must never eat the reserve. */
+  apiTransferCallBudget(): number {
+    return this.apiGuard.transferCallBudget();
+  }
+
+  async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
+    const getSpace = this.api.getSpace;
+    if (!getSpace) {
+      return null;
+    }
+    return this.callApi("getSpace", () => getSpace.call(this.api));
+  }
+
+  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+    const getDownloadUrl = this.api.getDownloadUrl;
+    if (!getDownloadUrl) {
+      throw new Error("PAN115_DOWNLOAD_UNSUPPORTED: storage api does not implement getDownloadUrl");
+    }
+    return this.callApi("getDownloadUrl", () => getDownloadUrl.call(this.api, input));
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
@@ -427,6 +550,14 @@ export class Storage115Executor implements StorageExecutor {
     directoryId: string;
     candidate: ResourceCandidate;
   }): Promise<TransferAttempt> {
+    // Fail fast ON the transfer line: the write-scope check and the before-snapshot
+    // below are preparatory calls whose only purpose is the ingest call the guard is
+    // about to refuse anyway — spending them burns 2–5 of the calls the reserve is
+    // holding for the wrap-up. Same check, same message, zero calls. It also refuses
+    // candidates that would never have reached an ingest call at all (missing or
+    // unsupported url, which executeCandidateTransfer rejects locally) — an accepted
+    // trade-off: at the budget edge the caller must stop transferring either way.
+    this.apiGuard.assertTransferBudget(isOfflineTaskCandidate(input.candidate) ? "addOfflineTask" : "receiveShare");
     const safeDirectoryId = await this.assertWithinWriteScope(input.directoryId, "transfer");
     const before = new Set((await this.listVideoFiles(safeDirectoryId)).map((file) => file.id));
     const action = await this.executeCandidateTransfer(input.candidate, safeDirectoryId);
@@ -519,134 +650,6 @@ export class Storage115Executor implements StorageExecutor {
     };
     this.nextTransferNumber += 1;
     return attempt;
-  }
-
-  /** Subtitle direct-link landing: submit the http url as a 115 offline task
-   *  (115's lixianssp add_task_url accepts http/https/ftp/magnet/ed2k), then
-   *  confirm the named file landed by reading listTree (NOT listVideoFiles —
-   *  subtitle extensions are invisible to that path). Mirrors transfer()'s
-   *  offline-task materialization window, but matches by FILE NAME instead of
-   *  by video extension diff. */
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt> {
-    // Boundary validation: the filename comes from an EXTERNAL provider (assrt).
-    // A path-y name like "subdir/file.ass" would pollute the synthetic
-    // candidateId and make the listTree endsWith-match ambiguous — reject it
-    // before spending any API call. Soft failure (attempt, not throw): the
-    // sandbox counts it like any other landing failure.
-    if (/[\\/]/.test(input.filename)) {
-      // Consume a number even for guard-rejected calls (same "one number per
-      // call" invariant as every other attempt) so ids stay unique; keep the
-      // raw filename OUT of the candidateId — it's exactly what pollutes ids.
-      const invalidAttemptNumber = this.nextTransferNumber;
-      this.nextTransferNumber += 1;
-      return {
-        id: `${input.workflowRunId}_subtitle_${invalidAttemptNumber}`,
-        workflowRunId: input.workflowRunId,
-        candidateId: `subtitle:invalid_name_${invalidAttemptNumber}`,
-        status: "failed",
-        providerMessage:
-          "SUBTITLE_INVALID_FILENAME: filename must be a bare name without path separators (路径分隔符)",
-        materializedFileIds: [],
-      };
-    }
-    const safeDirectoryId = await this.assertWithinWriteScope(input.directoryId, "transfer subtitle");
-    // Mirror transfer(): one number consumed per call from the SHARED transfer
-    // counter (video transfers advance it too, so the suffix reflects the run's
-    // overall attempt order, not a subtitle-only sequence), unconditionally — a
-    // failed subtitle attempt burns a slot just like a failed transfer does, so
-    // subsequent ids never collide.
-    const attemptNumber = this.nextTransferNumber;
-    this.nextTransferNumber += 1;
-    const candidateId = `subtitle:${input.filename}`;
-
-    // Landing detection is a BEFORE/AFTER diff (mirroring transfer()'s
-    // materialization diff): only a same-named file that APPEARS after the task
-    // was submitted counts. Matching a pre-existing file (an earlier attempt's
-    // leftover with the same name) would report success for a transfer that
-    // landed nothing. Match by exact basename — endsWith("/name") could be
-    // satisfied by a same-named file in any wrapper dir, which is intended, but
-    // exact basename keeps it unambiguous.
-    const basenameMatches = (path: string): boolean => path.split("/").pop() === input.filename;
-    const beforeIds = new Set(
-      (await this.listTree({ directoryId: safeDirectoryId, maxDepth: 2 }))
-        .filter((file) => basenameMatches(file.path))
-        .map((file) => file.providerFileId),
-    );
-
-    const action = await this.callApi("addOfflineTask", () =>
-      this.api.addOfflineTask({ url: input.url, directoryId: safeDirectoryId }),
-    );
-    if (!action.ok) {
-      return {
-        id: `${input.workflowRunId}_subtitle_${attemptNumber}`,
-        workflowRunId: input.workflowRunId,
-        candidateId,
-        status: "failed",
-        providerMessage: action.message,
-        materializedFileIds: [],
-      };
-    }
-
-    let remaining = this.subtitleMaterializeAttempts;
-    let materializedFileIds: string[] = [];
-    while (remaining > 0) {
-      // maxDepth: 2 bounds the per-poll API fan-out (listTree recurses + lists each
-      // subdir; the default depth-6 could explode calls on a big staging tree). A 115
-      // offline task lands the file directly under the target dir OR one wrapper level
-      // down, so depth 2 catches both while staying cheap.
-      const tree = await this.listTree({ directoryId: safeDirectoryId, maxDepth: 2 });
-      const hit = tree.find(
-        (file) => basenameMatches(file.path) && !beforeIds.has(file.providerFileId),
-      );
-      if (hit) {
-        materializedFileIds = [hit.providerFileId];
-        break;
-      }
-      remaining -= 1;
-      if (remaining > 0) await this.sleep(this.subtitleMaterializePollMs);
-    }
-
-    // Nothing materialized in the window: 115 queued a real background download we
-    // will not wait for. Best-effort cancel it (task_del) so it can't drop the file
-    // into staging AFTER the workflow moves on, and so it doesn't tie up offline-task
-    // quota — mirroring transfer()'s non-秒传 cleanup. The HTTP subtitle url has no
-    // infoHash up front, so resolve the queued task by matching its url in the task
-    // list, then remove it by the infoHash 115 assigned. Only cancel on an UNAMBIGUOUS
-    // single match — if the account-wide list has zero or multiple tasks for this url
-    // (e.g. a stale task from a prior run), skip rather than risk cancelling the wrong
-    // task. Never fail the attempt over cleanup.
-    if (materializedFileIds.length === 0) {
-      try {
-        const tasks = await this.callApi("listOfflineTasks", () => this.api.listOfflineTasks());
-        const matches = tasks.filter((task) => task.url === input.url && task.infoHash);
-        if (matches.length === 1) {
-          await this.callApi("removeOfflineTask", () =>
-            this.api.removeOfflineTask({ infoHashes: [matches[0]!.infoHash] }),
-          );
-        }
-      } catch {
-        // best-effort cleanup — a failed cancel must never fail the subtitle attempt
-      }
-    }
-
-    const status: TransferStatus =
-      materializedFileIds.length > 0 ? "succeeded" : "no_target_change";
-    return {
-      id: `${input.workflowRunId}_subtitle_${attemptNumber}`,
-      workflowRunId: input.workflowRunId,
-      candidateId,
-      status,
-      providerMessage:
-        status === "succeeded"
-          ? ""
-          : "subtitle offline task accepted but file did not materialize in window",
-      materializedFileIds,
-    };
   }
 
   async flattenDirectory(directoryId: string): Promise<{ moved: string[]; removed: string[] }> {
@@ -854,16 +857,13 @@ export class Storage115Executor implements StorageExecutor {
       return this.callApi("addOfflineTask", () => this.api.addOfflineTask({ url, directoryId }));
     }
 
-    if (url.startsWith("https://115.com/s/") || url.startsWith("https://115cdn.com/s/")) {
-      const parsed = parseShareUrl(url);
-      if (!parsed) {
-        return { ok: false, message: "invalid 115 share link" };
-      }
+    const parsedShare = parsePan115ShareUrl(url);
+    if (parsedShare) {
       const payloadPassword = stringValue(candidate.providerPayload["password"]);
       return this.callApi("receiveShare", () =>
         this.api.receiveShare({
-          shareCode: parsed.shareCode,
-          receiveCode: payloadPassword || parsed.receiveCode,
+          shareCode: parsedShare.shareCode,
+          receiveCode: payloadPassword || parsedShare.receiveCode,
           directoryId,
         }),
       );
@@ -1082,6 +1082,8 @@ export function createProtectedStorage115Executor(
     ...optionalExecutorOptions(options, env),
   };
   if (options.apiGuard) {
+    // A caller-supplied guard is used as-is: it must carry its own transferReserveCalls
+    // (the default reserve below is only applied when the factory builds the guard).
     executorOptions.apiGuard = options.apiGuard;
   } else {
     // The call budget is a lifetime backstop against runaway loops, not a
@@ -1091,12 +1093,16 @@ export function createProtectedStorage115Executor(
     executorOptions.apiGuardOptions = {
       minDelayMs: positiveIntFromEnv(env["MEDIA_TRACK_115_MIN_DELAY_MS"]) ?? 1_200,
       // HARD limit (throws Pan115RiskControlError) — default 300, configurable here.
-      // The agent gets a SOFT wrap-up warning earlier, at
-      // budgetSoftThreshold(maxCallsPerOperation) (= that value minus a fixed
-      // headroom) via the agent loop, so its own markObtained/
-      // discardStaging cleanup still fits before the hard stop. Override-safe: the
-      // soft threshold is derived from this value, never hardcoded.
+      // The agent is cut off PAN115_HARNESS_RESERVE_CALLS earlier (apiCallBudget)
+      // and gets a SOFT wrap-up warning at budgetSoftThreshold(apiCallBudget).
+      // Override-safe: the soft threshold is derived from the agent wall, never hardcoded.
       maxCallsPerOperation: positiveIntFromEnv(env["MEDIA_TRACK_115_MAX_API_CALLS"]) ?? 300,
+      // Wrap-up reserve: transfers stop at maxCallsPerOperation − 40 (default 260).
+      // See PAN115_TRANSFER_RESERVE_CALLS.
+      transferReserveCalls: PAN115_TRANSFER_RESERVE_CALLS,
+      // Harness reserve: the agent stops at max − 5; withCleanupBudget may spend
+      // the rest. See PAN115_HARNESS_RESERVE_CALLS.
+      harnessReserveCalls: PAN115_HARNESS_RESERVE_CALLS,
       maxListItemsPerResponse: 1000,
       ...options.apiGuardOptions,
     };
@@ -1129,12 +1135,6 @@ function optionalExecutorOptions(
   }
   if (options.offlineMaterializePollMs !== undefined) {
     executorOptions.offlineMaterializePollMs = options.offlineMaterializePollMs;
-  }
-  if (options.subtitleMaterializeAttempts !== undefined) {
-    executorOptions.subtitleMaterializeAttempts = options.subtitleMaterializeAttempts;
-  }
-  if (options.subtitleMaterializePollMs !== undefined) {
-    executorOptions.subtitleMaterializePollMs = options.subtitleMaterializePollMs;
   }
   if (options.sleep !== undefined) {
     executorOptions.sleep = options.sleep;
@@ -1294,8 +1294,11 @@ function transferMessage(
   return "";
 }
 
-function parseShareUrl(url: string): { shareCode: string; receiveCode: string } | null {
-  const match = /\/s\/([A-Za-z0-9]+)(?:\?([^#]+))?/.exec(url);
+const PAN115_SHARE_HOST_PATTERN =
+  /^\s*(?:https?:\/\/)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)\/s\/([A-Za-z0-9]+)(?:\?([^#]+))?/i;
+
+export function parsePan115ShareUrl(url: string): { shareCode: string; receiveCode: string } | null {
+  const match = PAN115_SHARE_HOST_PATTERN.exec(url);
   if (!match?.[1]) {
     return null;
   }

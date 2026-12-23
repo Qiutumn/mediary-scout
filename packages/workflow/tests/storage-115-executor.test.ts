@@ -4,7 +4,10 @@ import {
   createProtectedStorage115Executor,
   infoHashFromMagnet,
   Pan115ApiGuard,
+  Pan115AuthError,
   Pan115RiskControlError,
+  PAN115_HARNESS_RESERVE_CALLS,
+  PAN115_TRANSFER_RESERVE_CALLS,
   Storage115Executor,
   type Pan115ActionResult,
   type Pan115DirectoryInfo,
@@ -985,15 +988,16 @@ describe("Storage115Executor", () => {
       api,
       env: {
         MEDIA_TRACK_115_TEST_ROOT_CID: "test_root",
-        MEDIA_TRACK_115_MAX_API_CALLS: "2",
+        MEDIA_TRACK_115_MAX_API_CALLS: "8", // agent wall = 8 − harness reserve
         MEDIA_TRACK_115_MIN_DELAY_MS: "1",
       },
     });
 
     await executor.listVideoFiles("season_1");
     await executor.listVideoFiles("season_1");
+    await executor.listVideoFiles("season_1");
     await expect(executor.listVideoFiles("season_1")).rejects.toThrow(
-      "maxCallsPerOperation=2",
+      `maxCallsPerOperation=${8 - PAN115_HARNESS_RESERVE_CALLS}`,
     );
   });
 
@@ -1030,262 +1034,81 @@ describe("Storage115Executor", () => {
   });
 });
 
-describe("Storage115Executor.transferSubtitleUrl", () => {
-  it("createProtectedStorage115Executor passes the subtitle window options through (tuning must not be silently ignored)", async () => {
-    // Target a staging SUBDIR inside the write scope — the scope root itself is
-    // (correctly) protected from recursive listing.
+describe("115 factories wire the transfer reserve (收尾永远有额度)", () => {
+  it("createProtectedStorage115Executor: transfers stop at hard − PAN115_TRANSFER_RESERVE_CALLS, listings continue", async () => {
     const api = new FakePan115Api({
-      directories: { sub_stage: [] },
-      directoryInfo: { sub_stage: seasonPathInfo("test_root", "sub_stage") },
+      directories: { season_1: [] },
+      directoryInfo: { season_1: seasonPathInfo("test_root", "season_1") },
     });
-    let listCalls = 0;
-    api.addOfflineTask = async () => ({ ok: true, message: "accepted" });
-    const origList = api.listItems.bind(api);
-    api.listItems = async (input) => {
-      listCalls += 1;
-      // Listing #1 is the BEFORE-snapshot; the tuned window (1) polls exactly once
-      // (listing #2). Landing on listing #3 is inside the DEFAULT window (8) but
-      // outside the tuned one — if the factory drops the tuning, this sees succeeded.
-      if (listCalls === 3) {
-        api.directories["sub_stage"] = [{ fid: "late_sub", n: "Tuned.S01E01.ass", s: "40KB" }];
-      }
-      return origList(input);
-    };
+    const executor = createProtectedStorage115Executor({
+      api,
+      env: {
+        MEDIA_TRACK_115_TEST_ROOT_CID: "test_root",
+        MEDIA_TRACK_115_MAX_API_CALLS: "44", // transfer cutoff = 44 − 40 = 4
+        MEDIA_TRACK_115_MIN_DELAY_MS: "1",
+      },
+    });
+    expect(executor.apiCallBudget()).toBe(44 - PAN115_HARNESS_RESERVE_CALLS);
+    expect(executor.apiTransferCallBudget()).toBe(4);
+    for (let i = 0; i < 4; i += 1) {
+      await executor.listVideoFiles("season_1");
+    }
+    // transfer(): the refusal lands on the transfer line BEFORE any preparatory call
+    // (no write-scope check, no before-listing) — nothing is received.
+    await expect(
+      executor.transfer({
+        workflowRunId: "run_1",
+        directoryId: "season_1",
+        candidate: candidateFixture({
+          type: "115",
+          providerPayload: { url: "https://115.com/s/abc123?password=pw", rawType: "115" },
+        }),
+      }),
+    ).rejects.toThrow(/transfer budget exhausted before receiveShare/);
+    expect(api.receivedShares).toHaveLength(0);
+    await executor.listVideoFiles("season_1"); // still allowed (wrap-up class)
+  });
+
+  it("createBootstrapPan115CookieStorageExecutor carries the same reserve (kept in sync)", () => {
+    const executor = createBootstrapPan115CookieStorageExecutor({ cookie: "UID=1_abc" });
+    expect(executor.apiCallBudget()).toBe(300 - PAN115_HARNESS_RESERVE_CALLS);
+    expect(executor.apiTransferCallBudget()).toBe(300 - PAN115_TRANSFER_RESERVE_CALLS);
+  });
+
+  it("an explicit apiGuardOptions.transferReserveCalls overrides the factory default", () => {
+    const api = new FakePan115Api({ directories: { season_1: [] } });
     const executor = createProtectedStorage115Executor({
       api,
       env: { MEDIA_TRACK_115_TEST_ROOT_CID: "test_root" },
-      apiGuardOptions: { minDelayMs: 0 },
-      subtitleMaterializeAttempts: 1,
-      subtitleMaterializePollMs: 1,
-      sleep: async () => {},
+      apiGuardOptions: { minDelayMs: 0, transferReserveCalls: 0 },
     });
-
-    const attempt = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/onthefly/1/Tuned.S01E01.ass",
-      filename: "Tuned.S01E01.ass",
-      directoryId: "sub_stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("no_target_change");
+    expect(executor.apiTransferCallBudget()).toBe(executor.apiCallBudget());
   });
 
-  it("uses a subtitle-specific materialization window wider than the video default (live e2e: real assrt landings took ~60s, video window is 4x2s)", async () => {
-    const api = new FakePan115Api({ directories: { stage: [] } });
-    let listCalls = 0;
-    api.addOfflineTask = async () => ({ ok: true, message: "accepted" });
-    const origList = api.listItems.bind(api);
-    api.listItems = async (input) => {
-      listCalls += 1;
-      // The file materializes only on the 6th listing — beyond the video window
-      // (4 attempts) but inside the subtitle window.
-      if (listCalls === 6) {
-        api.directories["stage"] = [{ fid: "late_sub", n: "Late.S01E01.ass", s: "40KB" }];
-      }
-      return origList(input);
-    };
-    const executor = new Storage115Executor({ api, sleep: async () => {} });
+  it("transfer() fails fast ON the transfer line — no write-scope check, no before-snapshot listing is wasted", async () => {
+    const api = new FakePan115Api({ directories: { season_1: [] } });
+    const guard = new Pan115ApiGuard({ minDelayMs: 0, maxCallsPerOperation: 10, transferReserveCalls: 6 });
+    const executor = new Storage115Executor({ api, apiGuard: guard });
+    for (let i = 0; i < 4; i += 1) {
+      await executor.listVideoFiles("season_1"); // reaches the transfer line (10 − 6 = 4)
+    }
 
-    const attempt = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/onthefly/1/Late.S01E01.ass",
-      filename: "Late.S01E01.ass",
-      directoryId: "stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("succeeded");
-    expect(attempt.materializedFileIds).toEqual(["late_sub"]);
-  });
-
-  it("does NOT claim a pre-existing same-named file — only a file that APPEARS after submission counts", async () => {
-    const api = new FakePan115Api({
-      directories: { stage: [{ fid: "old_leftover", n: "Show.S01E01.ass", s: "1KB" }] },
-    });
-    api.addOfflineTask = async () => ({ ok: true, message: "accepted" }); // lands nothing new
-    const executor = new Storage115Executor({
-      api,
-      subtitleMaterializeAttempts: 1,
-      subtitleMaterializePollMs: 1,
-      sleep: async () => {},
-    });
-
-    const attempt = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/onthefly/1/Show.S01E01.ass",
-      filename: "Show.S01E01.ass",
-      directoryId: "stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("no_target_change");
-    expect(attempt.materializedFileIds).toEqual([]);
-  });
-
-  it("guard-rejected invalid filenames consume attempt numbers — ids never collide", async () => {
-    const api = new FakePan115Api({ directories: { stage: [] } });
-    const executor = new Storage115Executor({ api });
-
-    const a = await executor.transferSubtitleUrl!({ url: "http://x/a.ass", filename: "a/b.ass", directoryId: "stage", workflowRunId: "run-test" });
-    const b = await executor.transferSubtitleUrl!({ url: "http://x/c.ass", filename: "c\\d.ass", directoryId: "stage", workflowRunId: "run-test" });
-
-    expect(a.status).toBe("failed");
-    expect(b.status).toBe("failed");
-    expect(a.id).not.toBe(b.id);
-    expect(a.candidateId).not.toBe(b.candidateId);
-    expect(a.candidateId).not.toContain("/"); // raw filename kept OUT of the id
-  });
-
-  it("rejects a filename containing path separators at the boundary (zero API calls)", async () => {
-    const api = new FakePan115Api({ directories: { stage: [] } });
-    let offlineCalls = 0;
-    api.addOfflineTask = async () => {
-      offlineCalls += 1;
-      return { ok: true, message: "accepted" };
-    };
-    const executor = new Storage115Executor({ api });
-
-    const attempt = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/onthefly/1/evil.ass",
-      filename: "subdir/evil.ass",
-      directoryId: "stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("failed");
-    expect(attempt.providerMessage).toMatch(/path separator|路径分隔/i);
-    expect(attempt.materializedFileIds).toEqual([]);
-    expect(offlineCalls).toBe(0);
-  });
-
-  it("submits an offline task with the subtitle url, then confirms landing via listTree by filename", async () => {
-    const api = new FakePan115Api({
-      directories: { stage: [] },
-    });
-    const SUBTITLE_FILENAME = "Breaking.Bad.S02E01.ass";
-    api.addOfflineTask = async (input) => {
-      api.directories[input.directoryId] = [
-        ...(api.directories[input.directoryId] ?? []),
-        { fid: `sub_${input.url.slice(-6)}`, n: SUBTITLE_FILENAME, s: "718KB" },
-      ];
-      return { ok: true, message: "offline task accepted" };
-    };
-    const executor = new Storage115Executor({ api });
-
-    const attempt = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/onthefly/713570/-/1/Breaking.Bad.S02E01.ass?api=1",
-      filename: SUBTITLE_FILENAME,
-      directoryId: "stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("succeeded");
-    expect(attempt.materializedFileIds.length).toBe(1);
-    expect(attempt.providerMessage).toBe("");
-  });
-
-  it("reports failed when addOfflineTask returns ok:false (e.g. dead link)", async () => {
-    const api = new FakePan115Api({ directories: { stage: [] } });
-    api.addOfflineTask = async () => ({ ok: false, message: "invalid url" });
-    const executor = new Storage115Executor({ api });
-
-    const attempt = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/dead.zip",
-      filename: "dead.ass",
-      directoryId: "stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("failed");
-    expect(attempt.providerMessage).toContain("invalid url");
-    expect(attempt.materializedFileIds).toEqual([]);
-  });
-
-  it("reports no_target_change when the file never appears in listTree", async () => {
-    const api = new FakePan115Api({ directories: { stage: [] } });
-    api.addOfflineTask = async () => ({ ok: true, message: "accepted" });
-    const executor = new Storage115Executor({
-      api,
-      subtitleMaterializeAttempts: 1,
-      subtitleMaterializePollMs: 1,
-      sleep: async () => {},
-    });
-
-    const attempt = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/onthefly/slow.ass",
-      filename: "slow.ass",
-      directoryId: "stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("no_target_change");
-    expect(attempt.materializedFileIds).toEqual([]);
-  });
-
-  it("best-effort cancels the in-flight offline task on no_target_change (frees quota, prevents late drop)", async () => {
-    const SUBTITLE_URL = "http://file0.assrt.net/onthefly/never-lands.ass";
-    const api = new FakePan115Api({
-      directories: { stage: [] },
-      offlineTaskList: [
-        { infoHash: "hash-abc", name: "never-lands.ass", percentDone: 0, status: 1, statusText: "downloading", url: SUBTITLE_URL },
-      ],
-    });
-    api.addOfflineTask = async () => ({ ok: true, message: "accepted" });
-    const executor = new Storage115Executor({
-      api,
-      subtitleMaterializeAttempts: 1,
-      subtitleMaterializePollMs: 1,
-      sleep: async () => {},
-    });
-
-    const attempt = await executor.transferSubtitleUrl!({
-      url: SUBTITLE_URL,
-      filename: "never-lands.ass",
-      directoryId: "stage",
-      workflowRunId: "run-test",
-    });
-
-    expect(attempt.status).toBe("no_target_change");
-    expect(api.removedOfflineHashes).toContain("hash-abc"); // the queued task was cancelled by its infoHash
-  });
-
-  it("assigns DISTINCT attempt ids across a succeed-then-fail sequence on one executor (no transfer_attempts PK collision)", async () => {
-    // A multi-file subtitle package loops transferSubtitleUrl per file on the SAME
-    // executor instance. A succeeded call followed by a failed call must NOT reuse
-    // the same attempt id — otherwise both attempts collide on the transfer_attempts
-    // primary key and the run's single-transaction persist rolls back, losing the
-    // video's obtained marks (a subtitle failure blocking the video).
-    const api = new FakePan115Api({ directories: { stage: [] } });
-    let call = 0;
-    api.addOfflineTask = async (input) => {
-      call += 1;
-      if (call === 1) {
-        api.directories[input.directoryId] = [
-          ...(api.directories[input.directoryId] ?? []),
-          { fid: "sub_ok", n: "Show.S01E01.ass", s: "700KB" },
-        ];
-        return { ok: true, message: "offline task accepted" };
-      }
-      return { ok: false, message: "invalid url" };
-    };
-    const executor = new Storage115Executor({ api });
-
-    const first = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/onthefly/1/Show.S01E01.ass",
-      filename: "Show.S01E01.ass",
-      directoryId: "stage",
-      workflowRunId: "run-collide",
-    });
-    const second = await executor.transferSubtitleUrl!({
-      url: "http://file0.assrt.net/dead.ass",
-      filename: "Show.S01E02.ass",
-      directoryId: "stage",
-      workflowRunId: "run-collide",
-    });
-
-    expect(first.status).toBe("succeeded");
-    expect(second.status).toBe("failed");
-    expect(first.id).not.toBe(second.id); // distinct ids — no PK collision
+    await expect(
+      executor.transfer({
+        workflowRunId: "run_1",
+        directoryId: "season_1",
+        candidate: candidateFixture({
+          type: "115",
+          providerPayload: { url: "https://115.com/s/abc123?password=pw", rawType: "115" },
+        }),
+      }),
+    ).rejects.toThrow(/transfer budget exhausted before receiveShare/);
+    expect(api.listCalls).toHaveLength(4); // the 4 listVideoFiles only — no before-snapshot
+    expect(api.receivedShares).toEqual([]);
+    expect(guard.callsSpent()).toBe(4); // the refusal itself costs nothing
   });
 });
+
 
 class FakePan115Api implements Pan115StorageApi {
   readonly directories: Record<string, Pan115Item[]>;

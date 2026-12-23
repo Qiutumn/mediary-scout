@@ -1,30 +1,109 @@
 /**
- * Quark (夸克网盘) HTTP client — the brand-2 analogue of Pan115CookieClient.
- * Cookie auth at `drive-pc.quark.cn`, JSON bodies, response shape
- * `{code, message, data}` where `code===0` is success. All endpoints below were
- * captured live (see the quark spec) — no signature params (kps/sign/vcode) are
- * needed, the cookie alone authenticates.
+ * 阿里云盘族 (Alibaba cloud-drive family) HTTP client — 夸克 and UC share ONE
+ * protocol. Originally quark-only; UC joined 2026-10-23 after live probing
+ * proved every layer identical (share token → detail → save → poll, the same
+ * `{code, message, data}` envelope, and even the same dead-cookie code 31001).
+ * The two differ ONLY in host / fixed query / UA / referer — everything below
+ * is driven by a `CloudDriveProfile`, never by a brand `if`.
+ *
+ * Cookie auth at `<baseUrl>`, JSON bodies, response shape
+ * `{code, message, data}` where `code===0` is success. No signature params
+ * (kps/sign/vcode) are needed — the cookie alone authenticates.
  *
  * 转存 (the 115-秒传 equivalent) is a 4-step chain: share token → share detail →
- * save → poll task. Magnet/offline has NO web API on quark, so it lives in the
- * executor's fail-loud path, not here.
+ * save → poll task. Magnet/offline has NO usable web API on quark, and on UC it
+ * is gated behind a runtime-injected `window.encryption` (see the brand
+ * evaluation ledger), so it lives in the executor's fail-loud path, not here.
  */
 
+import { parseFiniteMetric } from "./domain.js";
 import { fetchWithTimeout } from "./fetch-with-timeout.js";
+import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 
-const QUARK_BASE_URL = "https://drive-pc.quark.cn";
-// Fixed query every quark pc-web call carries. uc_param_str is intentionally empty.
-const QUARK_BASE_QUERY = "pr=ucpro&fr=pc&uc_param_str=";
-const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/124 Safari/537.36";
+/** The per-brand half of the family protocol: everything that actually differs. */
+export interface CloudDriveProfile {
+  /** Brand key — also the StorageProvider id. */
+  key: "quark" | "uc";
+  /** Human label used in error messages. */
+  label: string;
+  baseUrl: string;
+  /** Fixed query string every pc-web call carries for this brand. The two are
+   *  NOT interchangeable: sending quark's `pr=ucpro&fr=pc&uc_param_str=` to UC
+   *  returns 403 code=41027 分享不存在 (verified live 2026-10-23). */
+  query: string;
+  userAgent: string;
+  /** Desktop client UA required by `/1/clouddrive/file/download` (Quark rejects
+   *  plain Chrome/124 UA with code=23018 — live-verified 2026-11-28).
+   *  Optional for custom profiles; defaults to `userAgent`. */
+  downloadUserAgent?: string;
+  referer: string;
+  origin: string;
+  /** Uppercase prefix for thrown error codes (QUARK_… / UC_…). */
+  errorPrefix: string;
+  /** Stable browser-site host a user pastes a share link from (docs/UI only). */
+  shareHostPattern: RegExp;
+}
+
+/**
+ * Anchor a share-host pattern so it can only match at a real host boundary.
+ * Without this, an unanchored `pan\.quark\.cn\/s\/…` accepts BOTH
+ * `https://evilpan.quark.cn/s/x` (a lookalike registrable domain) and
+ * `https://attacker.com/drive.uc.cn/s/x` (a path substring) — either would become
+ * a "transferable" candidate that can never land. Leading whitespace is tolerated
+ * (pasted links often carry it); anything else must be the URL's very start.
+ */
+function SHARE_HOST(body: RegExp): RegExp {
+  return new RegExp(`^\\s*(?:https?:\\/\\/)?${body.source}`, body.flags);
+}
+
+export const QUARK_PROFILE: CloudDriveProfile = {
+  key: "quark",
+  label: "夸克网盘",
+  baseUrl: "https://drive-pc.quark.cn",
+  // uc_param_str is intentionally empty.
+  query: "pr=ucpro&fr=pc&uc_param_str=",
+  userAgent:
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/124 Safari/537.36",
+  downloadUserAgent:
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+    "quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 " +
+    "Safari/537.36 Channel/pckk_other_ch",
+  referer: "https://pan.quark.cn/",
+  origin: "https://pan.quark.cn",
+  errorPrefix: "QUARK",
+  shareHostPattern: SHARE_HOST(/pan\.quark\.cn\/s\/([0-9a-zA-Z]+)(?:[?#]([^#]*))?/),
+};
+
+/** UC profile — captured live 2026-10-23 (drive.uc.cn web client 2.5.20). */
+export const UC_PROFILE: CloudDriveProfile = {
+  key: "uc",
+  label: "UC网盘",
+  baseUrl: "https://pc-api.uc.cn",
+  query: "pr=UCBrowser&fr=pc&sys=darwin&ve=1.8.6",
+  userAgent:
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+    "uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 " +
+    "Safari/537.36 Channel/pckk_other_ch",
+  downloadUserAgent:
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+    "uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 " +
+    "Safari/537.36 Channel/pckk_other_ch",
+  referer: "https://drive.uc.cn",
+  origin: "https://drive.uc.cn",
+  errorPrefix: "UC",
+  shareHostPattern: SHARE_HOST(/drive\.uc\.cn\/s\/([0-9a-zA-Z]+)(?:[?#]([^#]*))?/),
+};
+
 const DEFAULT_LIST_PAGE_SIZE = 50;
 const DEFAULT_POLL_ATTEMPTS = 12;
 const DEFAULT_POLL_DELAY_MS = 800;
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
 
-/** Quark's "require login" code — the dead-cookie signal (HTTP 401, code 31001). */
-const QUARK_AUTH_CODE = 31001;
+/** Quark's "require login" code — the dead-cookie signal (HTTP 401, code 31001).
+ *  UC uses the SAME code (verified live 2026-10-23: `401 {"code":31001,
+ *  "message":"require login [guest]"}`), so one constant covers the family. */
+const FAMILY_AUTH_CODE = 31001;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -32,13 +111,24 @@ export interface QuarkHttpInit {
   method: "GET" | "POST";
   headers: Record<string, string>;
   body?: string;
+  signal?: AbortSignal;
 }
 
 export type QuarkFetchJson = (url: string, init: QuarkHttpInit) => Promise<unknown>;
+export type QuarkFetchDownloadResponse = (
+  url: string,
+  init: QuarkHttpInit,
+) => Promise<{ body: unknown; setCookies: string[] }>;
 
 export interface QuarkCookieClientOptions {
   cookie: string;
+  /** Which family member to talk to. Defaults to 夸克 (back-compat: every caller
+   *  written before UC existed passes only a cookie). */
+  profile?: CloudDriveProfile;
   fetchJson?: QuarkFetchJson;
+  /** Optional header-aware transport for `/file/download`, which rotates `__puus`
+   *  via `Set-Cookie`. Defaults to real fetch when `fetchJson` is not injected. */
+  fetchDownloadResponse?: QuarkFetchDownloadResponse;
   userAgent?: string;
   /** Injectable sleep between task-poll attempts (tests pass a no-op). */
   sleep?: (ms: number) => Promise<void>;
@@ -61,10 +151,10 @@ export interface QuarkShareItem extends QuarkItem {
 }
 
 /**
- * The cookie is dead (logged in elsewhere / expired). Quark signals this as
- * HTTP 401 + `{code:31001, message:"require login [guest]"}`. Distinct from a
- * bad-param failure so the worker can FREEZE the drive on this specifically.
- * Mirrors Pan115AuthError.
+ * The cookie is dead (logged in elsewhere / expired). Quark and UC both signal
+ * this as HTTP 401 + `{code:31001, message:"require login [guest]"}`. Distinct
+ * from a bad-param failure so the worker can FREEZE the drive on this
+ * specifically. Mirrors Pan115AuthError.
  */
 export class QuarkAuthError extends Error {
   readonly code: number | null;
@@ -79,9 +169,18 @@ export function isQuarkAuthError(error: unknown): error is QuarkAuthError {
   return error instanceof QuarkAuthError;
 }
 
+/** Family-neutral alias — UC and 夸克 throw the SAME error class, so brand-DSL
+ *  code reads better as `isCloudDriveAuthError`. One class, not two: the worker
+ *  freezes the drive on it either way, and `storage-auth-error.ts` already
+ *  aggregates by brand. */
+export const CloudDriveAuthError = QuarkAuthError;
+export const isCloudDriveAuthError = isQuarkAuthError;
+
 export class QuarkCookieClient {
   private readonly cookie: string;
+  private readonly profile: CloudDriveProfile;
   private readonly fetchJson: QuarkFetchJson;
+  private readonly fetchDownloadResponse: QuarkFetchDownloadResponse;
   private readonly userAgent: string;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly pollAttempts: number;
@@ -93,8 +192,14 @@ export class QuarkCookieClient {
       throw new Error("QUARK_COOKIE is required to create QuarkCookieClient");
     }
     this.cookie = cookie;
+    this.profile = options.profile ?? QUARK_PROFILE;
     this.fetchJson = options.fetchJson ?? defaultFetchJson;
-    this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
+    this.fetchDownloadResponse =
+      options.fetchDownloadResponse ??
+      (options.fetchJson
+        ? async (url, init) => ({ body: await this.fetchJson(url, init), setCookies: [] })
+        : defaultFetchDownloadResponse);
+    this.userAgent = options.userAgent ?? this.profile.userAgent;
     this.sleepFn = options.sleep ?? sleep;
     this.pollAttempts = options.pollAttempts ?? DEFAULT_POLL_ATTEMPTS;
     this.pollDelayMs = options.pollDelayMs ?? DEFAULT_POLL_DELAY_MS;
@@ -109,7 +214,7 @@ export class QuarkCookieClient {
       ["_fetch_total", "1"],
       ["_sort", "file_type:asc,updated_at:desc"],
     ]);
-    const data = unwrap(response, "QUARK_LIST_ITEMS_FAILED");
+    const data = unwrap(response, this.errCode("LIST_ITEMS_FAILED"));
     return listFrom(data);
   }
 
@@ -118,7 +223,7 @@ export class QuarkCookieClient {
    *  write-scope root with these calls. */
   async getFileInfo(fid: string): Promise<{ fid: string; file_name: string; pdir_fid: string; dir: boolean }> {
     const response = await this.getJson("/1/clouddrive/file/info", [["fid", fid]]);
-    const data = unwrap(response, "QUARK_FILE_INFO_FAILED");
+    const data = unwrap(response, this.errCode("FILE_INFO_FAILED"));
     return {
       fid: stringValue(recordValue(data, "fid")),
       file_name: stringValue(recordValue(data, "file_name")),
@@ -134,10 +239,10 @@ export class QuarkCookieClient {
       dir_path: "",
       dir_init_lock: false,
     });
-    const data = unwrap(response, "QUARK_CREATE_FOLDER_FAILED");
+    const data = unwrap(response, this.errCode("CREATE_FOLDER_FAILED"));
     const fid = stringValue(recordValue(data, "fid"));
     if (!fid) {
-      throw new Error("QUARK_CREATE_FOLDER_FAILED: response missing data.fid");
+      throw new Error(`${this.errCode("CREATE_FOLDER_FAILED")}: response missing data.fid`);
     }
     return fid;
   }
@@ -148,10 +253,10 @@ export class QuarkCookieClient {
       pwd_id: input.pwd_id,
       passcode: input.passcode,
     });
-    const data = unwrap(response, "QUARK_SHARE_TOKEN_FAILED");
+    const data = unwrap(response, this.errCode("SHARE_TOKEN_FAILED"));
     const stoken = stringValue(recordValue(data, "stoken"));
     if (!stoken) {
-      throw new Error("QUARK_SHARE_TOKEN_FAILED: response missing data.stoken");
+      throw new Error(`${this.errCode("SHARE_TOKEN_FAILED")}: response missing data.stoken`);
     }
     return stoken;
   }
@@ -176,7 +281,7 @@ export class QuarkCookieClient {
       ["_fetch_total", "1"],
       ["_sort", "file_type:asc,updated_at:desc"],
     ]);
-    const data = unwrap(response, "QUARK_SHARE_DETAIL_FAILED");
+    const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
     return listFrom(data) as QuarkShareItem[];
   }
 
@@ -198,10 +303,10 @@ export class QuarkCookieClient {
       pdir_fid: input.pdirFid ?? "0",
       scene: "link",
     });
-    const data = unwrap(response, "QUARK_SHARE_SAVE_FAILED");
+    const data = unwrap(response, this.errCode("SHARE_SAVE_FAILED"));
     const taskId = stringValue(recordValue(data, "task_id"));
     if (!taskId) {
-      throw new Error("QUARK_SHARE_SAVE_FAILED: response missing data.task_id");
+      throw new Error(`${this.errCode("SHARE_SAVE_FAILED")}: response missing data.task_id`);
     }
     return taskId;
   }
@@ -214,7 +319,7 @@ export class QuarkCookieClient {
         ["task_id", taskId],
         ["retry_index", String(i)],
       ]);
-      const data = unwrap(response, "QUARK_TASK_FAILED");
+      const data = unwrap(response, this.errCode("TASK_FAILED"));
       if (numberValue(recordValue(data, "status")) === 2) {
         return true;
       }
@@ -231,7 +336,7 @@ export class QuarkCookieClient {
       filelist: fids,
       exclude_fids: [],
     });
-    await this.awaitTaskFrom(response, "QUARK_DELETE_FAILED");
+    await this.awaitTaskFrom(response, this.errCode("DELETE_FAILED"));
   }
 
   /** Move files. Async on quark — returns a task_id we poll to completion so the
@@ -243,7 +348,7 @@ export class QuarkCookieClient {
       exclude_fids: [],
       action_type: 1,
     });
-    await this.awaitTaskFrom(response, "QUARK_MOVE_FAILED");
+    await this.awaitTaskFrom(response, this.errCode("MOVE_FAILED"));
   }
 
   /** Unwrap a task-returning response and poll its task_id to completion (if any). */
@@ -260,44 +365,127 @@ export class QuarkCookieClient {
       fid: input.fid,
       file_name: input.name,
     });
-    unwrap(response, "QUARK_RENAME_FAILED");
+    unwrap(response, this.errCode("RENAME_FAILED"));
+  }
+
+  /** Query total and used storage capacity (`GET /1/clouddrive/member`).
+   *  Note: `totalBytes - usedBytes` can be negative when SVIP expires and total
+   *  capacity drops back to 10 GB while existing files still occupy > 1 TB. */
+  async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
+    const response = await this.getJson("/1/clouddrive/member", []);
+    const data = unwrap(response, this.errCode("SPACE_FAILED"));
+    const totalBytes = parseFiniteMetric(recordValue(data, "total_capacity"));
+    const usedBytes = parseFiniteMetric(recordValue(data, "use_capacity"));
+    if (!Number.isFinite(totalBytes) || !Number.isFinite(usedBytes) || totalBytes <= 0) {
+      return null;
+    }
+    return { totalBytes, usedBytes };
+  }
+
+  /**
+   * Resolve a CDN download URL for a Quark/UC file id (`POST /1/clouddrive/file/download`).
+   * Live-verified 2026-11-28:
+   *  - Quark requires desktop UA (`profile.downloadUserAgent`, Chrome/124 fails code=23018).
+   *  - Both Quark and UC return a fresh `__puus` via response `Set-Cookie` that MUST be
+   *    merged into the Cookie header sent to the CDN (alongside Referer + desktop UA);
+   *    bare players get 403/412, so `supportsRedirect` is `false` (served via Range proxy).
+   */
+  async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    const downloadUserAgent = this.profile.downloadUserAgent ?? this.profile.userAgent;
+    const { body, setCookies } = await this.fetchDownloadResponse(
+      `${this.profile.baseUrl}/1/clouddrive/file/download?${this.profile.query}`,
+      {
+        method: "POST",
+        headers: {
+          ...this.headers(),
+          "User-Agent": downloadUserAgent,
+        },
+        body: JSON.stringify({ fids: [input.fileId] }),
+        ...(input.signal ? { signal: input.signal } : {}),
+      },
+    );
+    let data: unknown;
+    try {
+      data = unwrap(body, this.errCode("DOWNLOAD_FAILED"));
+    } catch (error) {
+      if (isQuarkAuthError(error)) {
+        throw error;
+      }
+      if (isFamilyNotFoundError(error)) {
+        throw new DriveFileNotFoundError(
+          this.profile.key,
+          input.fileId,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      throw error;
+    }
+    const items = Array.isArray(data) ? data.filter(isRecord) : isRecord(data) ? [data] : [];
+    const first = items[0];
+    if (!first) {
+      throw new DriveFileNotFoundError(this.profile.key, input.fileId, "empty download response");
+    }
+    const url = stringValue(recordValue(first, "download_url"));
+    if (!url) {
+      throw new Error(`${this.errCode("DOWNLOAD_FAILED")}: response missing download_url`);
+    }
+    const fileName = stringValue(recordValue(first, "file_name"));
+    const fileSize = numberValue(recordValue(first, "size"));
+    const effectiveCookie = mergeCookies(this.cookie, setCookies);
+    return {
+      url,
+      headers: {
+        Cookie: effectiveCookie,
+        Referer: this.profile.referer,
+        "User-Agent": downloadUserAgent,
+      },
+      supportsRedirect: false,
+      ...(fileName ? { fileName } : {}),
+      ...(Number.isFinite(fileSize) && fileSize > 0 ? { fileSize } : {}),
+      ttlMs: 10 * 60 * 1000,
+    };
   }
 
   private async getJson(path: string, params: Array<[string, string]>): Promise<unknown> {
-    const query = new URLSearchParams(QUARK_BASE_QUERY);
+    const query = new URLSearchParams(this.profile.query);
     for (const [key, value] of params) {
       query.set(key, value);
     }
-    return this.fetchJson(`${QUARK_BASE_URL}${path}?${query.toString()}`, {
+    return this.fetchJson(`${this.profile.baseUrl}${path}?${query.toString()}`, {
       method: "GET",
       headers: this.headers(),
     });
   }
 
   private async postJson(path: string, body: unknown): Promise<unknown> {
-    return this.fetchJson(`${QUARK_BASE_URL}${path}?${QUARK_BASE_QUERY}`, {
+    return this.fetchJson(`${this.profile.baseUrl}${path}?${this.profile.query}`, {
       method: "POST",
       headers: this.headers(),
       body: JSON.stringify(body),
     });
   }
 
+  private errCode(suffix: string): string {
+    return `${this.profile.errorPrefix}_${suffix}`;
+  }
+
   private headers(): Record<string, string> {
     return {
       Cookie: this.cookie,
       "User-Agent": this.userAgent,
-      Referer: "https://pan.quark.cn/",
-      Origin: "https://pan.quark.cn",
+      Referer: this.profile.referer,
+      Origin: this.profile.origin,
       "Content-Type": "application/json",
       Accept: "application/json, text/plain, */*",
     };
   }
 }
 
-/** Extract the stable quark account id from a cookie (`__uid=` preferred, `__kps=`
- *  fallback — both carry the same opaque per-account token). Keys the
- *  instance-wide UNIQUE(provider, provider_uid). */
-export function parseQuarkUid(cookie: string): string | null {
+/** Extract the stable family account id from a cookie (`__uid=` preferred,
+ *  `__kps=` fallback — both carry the same opaque per-account token). Verified
+ *  live that UC uses the identical cookie key names, so one parser serves the
+ *  whole family. Keys the instance-wide UNIQUE(provider, provider_uid). */
+export function parseCloudDriveUid(cookie: string): string | null {
   const uid = /(?:^|;|\s)__uid=([^;]+)/.exec(cookie);
   if (uid?.[1]) {
     return uid[1].trim();
@@ -306,10 +494,110 @@ export function parseQuarkUid(cookie: string): string | null {
   return kps?.[1] ? kps[1].trim() : null;
 }
 
+/** Back-compat alias — 夸克 callers predate the family rename. */
+export const parseQuarkUid = parseCloudDriveUid;
+
+async function defaultFetchDownloadResponse(
+  url: string,
+  init: QuarkHttpInit,
+): Promise<{ body: unknown; setCookies: string[] }> {
+  const requestInit: RequestInit = { method: init.method, headers: init.headers };
+  if (init.body !== undefined) {
+    requestInit.body = init.body;
+  }
+  if (init.signal !== undefined) {
+    requestInit.signal = init.signal;
+  }
+  const response = await fetchWithTimeout(url, requestInit, DEFAULT_HTTP_TIMEOUT_MS);
+  const setCookies =
+    typeof response.headers.getSetCookie === "function"
+      ? response.headers.getSetCookie()
+      : (() => {
+          const single = response.headers.get("set-cookie");
+          return single ? splitSetCookieHeader(single) : [];
+        })();
+  const text = await response.text();
+  try {
+    return { body: JSON.parse(text) as unknown, setCookies };
+  } catch {
+    throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
+  }
+}
+
+/** Split a comma-joined `Set-Cookie` header without breaking commas inside `Expires=Day, DD Mon YYYY...`.
+ *  A comma begins a new cookie iff it is followed by a `name=` pair before any `;` or `,`. */
+export function splitSetCookieHeader(header: string): string[] {
+  const result: string[] = [];
+  let start = 0;
+  for (let i = 0; i < header.length; i += 1) {
+    if (header[i] !== ",") continue;
+    const rest = header.slice(i + 1);
+    if (/^\s*[^;,\s=]+\s*=/.test(rest)) {
+      const piece = header.slice(start, i).trim();
+      if (piece) result.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = header.slice(start).trim();
+  if (tail) result.push(tail);
+  return result;
+}
+
+/** Merge response `Set-Cookie` headers onto an existing cookie string without losing
+ *  existing auth cookies. Skips expired/deleted cookies cleanly. */
+export function mergeCookies(baseCookie: string, setCookies: readonly string[]): string {
+  const jar = new Map<string, string>();
+  for (const part of baseCookie.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    jar.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+  }
+  for (const line of setCookies) {
+    const segments = line.split(";").map((s) => s.trim());
+    const pair = segments[0] ?? "";
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    // Skip deletion directives (Max-Age<=0 or Expires in the past) or empty values
+    // that would wipe a still-valid cookie (UC empty-cookie lesson).
+    const lowerAttrs = segments.slice(1).map((s) => s.toLowerCase());
+    const isDeleted = lowerAttrs.some((attr) => {
+      if (attr.startsWith("max-age=")) {
+        const n = Number(attr.slice("max-age=".length));
+        return Number.isFinite(n) && n <= 0;
+      }
+      if (attr.startsWith("expires=")) {
+        const ts = Date.parse(attr.slice("expires=".length));
+        return Number.isFinite(ts) && ts <= Date.now();
+      }
+      return false;
+    });
+    if (isDeleted) {
+      jar.delete(name);
+      continue;
+    }
+    if (value) {
+      jar.set(name, value);
+    }
+  }
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function isFamilyNotFoundError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /\bcode=(?:41008|41002|23000|23001)\b|file\s*not\s*found|文件不存在|已删除/i.test(error.message);
+}
+
 async function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unknown> {
   const requestInit: RequestInit = { method: init.method, headers: init.headers };
   if (init.body !== undefined) {
     requestInit.body = init.body;
+  }
+  if (init.signal !== undefined) {
+    requestInit.signal = init.signal;
   }
   const response = await fetchWithTimeout(url, requestInit, DEFAULT_HTTP_TIMEOUT_MS);
   // Quark returns its {code:31001} auth body WITH HTTP 401, so parse the JSON
@@ -334,13 +622,20 @@ function unwrap(response: unknown, genericPrefix: string): unknown {
   }
   const message = responseMessage(response);
   if (isAuthFailure(code, message)) {
-    throw new QuarkAuthError(`QUARK_AUTH_FAILED: ${message}`, code);
+    // One class for the whole family (see CloudDriveAuthError). The prefix's brand
+    // half carries into the message, so logs read UC_AUTH_FAILED on a UC drive.
+    throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: ${message}`, code);
   }
   throw new Error(`${genericPrefix}: code=${code} ${message}`);
 }
 
+/** "QUARK_SHARE_SAVE_FAILED" → "QUARK" (the brand half of an error code). */
+function familyOf(errorCode: string): string {
+  return errorCode.split("_")[0] ?? errorCode;
+}
+
 function isAuthFailure(code: number, message: string): boolean {
-  if (code === QUARK_AUTH_CODE) {
+  if (code === FAMILY_AUTH_CODE) {
     return true;
   }
   return /require login|未登录|登录|登陆|relogin/i.test(message);

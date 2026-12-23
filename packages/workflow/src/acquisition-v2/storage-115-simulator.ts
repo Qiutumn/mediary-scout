@@ -63,17 +63,21 @@ const SUBTITLE_EXTENSIONS = /\.(srt|ass|ssa|sub|idx|vtt|sup|smi)$/i;
  *  executor both satisfy it. */
 export interface StorageV2 {
   createDirectory(input: { name: string; parentId: string }): Promise<string>;
-  transferCandidate(input: { candidateId: string; intoDirectoryId: string }): Promise<TransferAttemptResult>;
-  /** A candidate's link kind. Every 转存分享 brand (115/夸克/天翼/123) fails LOUD
+  transferCandidate(input: {
+    candidateId: string;
+    intoDirectoryId: string;
+    storageId?: string;
+  }): Promise<TransferAttemptResult>;
+  /** A candidate's link kind. Every 转存分享 brand (115/夸克/天翼/123/光鸭) fails LOUD
    *  on a dead link (链接已过期/分享已取消/分享不存在 come back immediately); a
    *  magnet's success is only knowable by the landing point appearing. So
    *  `transferUntilLanded` (which iterates on failure) accepts only "share"
    *  candidates and uses this to reject magnets/unknown links up front. */
   candidateLinkKind(candidateId: string): "share" | "magnet" | "unknown";
-  listTree(input: { directoryId: string }): Promise<SimTreeFile[]>;
+  listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]>;
   /** Recursive list of subdirectories under a directory (path relative to it) —
    *  the source of the wrapper-dir handle flatten removes. */
-  listSubdirectories(input: { directoryId: string }): Promise<Array<{ id: string; path: string }>>;
+  listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>>;
   moveFiles(input: { fileIds: string[]; targetDirectoryId: string }): Promise<{ moved: string[] }>;
   /** Rename a single file in place (same directory) — the subtitle-rename exception. */
   renameFile(input: { directoryId: string; fileId: string; newName: string }): Promise<void>;
@@ -82,15 +86,6 @@ export interface StorageV2 {
   deleteFiles(input: { directoryId: string; fileIds: string[] }): Promise<{ deleted: string[] }>;
   /** Remove a directory and everything nested under it (the flatten peel-off). */
   removeDirectory(input: { directoryId: string }): Promise<{ removed: string[] }>;
-  /** Subtitle direct-link landing (test-double): drops a same-named file into the
-   *  target dir so sandbox/agent-loop tests work without a real 115 round-trip.
-   *  No workflowRunId here: run identity is the ADAPTER's business (RealStorageV2
-   *  scopes attempts to its own run) — callers must not pretend to control it. */
-  transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    intoDirectoryId: string;
-  }): Promise<TransferAttemptResult>;
 }
 
 export class Storage115Simulator implements StorageV2 {
@@ -187,33 +182,18 @@ export class Storage115Simulator implements StorageV2 {
     return { status: "succeeded", materializedFileIds };
   }
 
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    intoDirectoryId: string;
-  }): Promise<TransferAttemptResult> {
-    if (!this.dirs.has(input.intoDirectoryId)) {
-      throw new Error(`SIM_DIR_NOT_FOUND: target ${input.intoDirectoryId}`);
-    }
-    this.spendBudget(1);
-    const id = this.nextId("file");
-    this.files.set(id, {
-      id,
-      name: input.filename,
-      parentId: input.intoDirectoryId,
-      sizeBytes: 1024, // test double; size irrelevant to subtitle logic
-    });
-    return { status: "succeeded", materializedFileIds: [id] };
-  }
-
-  /** Recursive, path-preserving snapshot of everything under a directory. */
-  async listTree(input: { directoryId: string }): Promise<SimTreeFile[]> {
+  /** Recursive, path-preserving snapshot of everything under a directory.
+   *  Same walk as the real executors: the root is depth 1, and a directory
+   *  deeper than maxDepth is not opened. Default 6. */
+  async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (!this.dirs.has(input.directoryId)) {
       throw new Error(`SIM_DIR_NOT_FOUND: ${input.directoryId}`);
     }
     this.spendBudget(1);
+    const maxDepth = input.maxDepth ?? 6;
     const out: SimTreeFile[] = [];
-    const walk = (dirId: string, prefix: string): void => {
+    const walk = (dirId: string, prefix: string, depth: number): void => {
+      if (depth > maxDepth) return;
       for (const file of this.files.values()) {
         if (file.parentId === dirId) {
           out.push({
@@ -227,11 +207,11 @@ export class Storage115Simulator implements StorageV2 {
       }
       for (const dir of this.dirs.values()) {
         if (dir.parentId === dirId) {
-          walk(dir.id, `${prefix}${dir.name}/`);
+          walk(dir.id, `${prefix}${dir.name}/`, depth + 1);
         }
       }
     };
-    walk(input.directoryId, "");
+    walk(input.directoryId, "", 1);
     return out.sort((a, b) => a.path.localeCompare(b.path));
   }
 
@@ -268,23 +248,26 @@ export class Storage115Simulator implements StorageV2 {
     file.name = input.newName;
   }
 
-  /** Recursive subdirectories of a directory, path-relative to it. */
-  async listSubdirectories(input: { directoryId: string }): Promise<Array<{ id: string; path: string }>> {
+  /** Recursive subdirectories of a directory, path-relative to it.
+   *  Root is depth 1; a directory past maxDepth is not opened. Default 6. */
+  async listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>> {
     if (!this.dirs.has(input.directoryId)) {
       throw new Error(`SIM_DIR_NOT_FOUND: ${input.directoryId}`);
     }
     this.spendBudget(1);
+    const maxDepth = input.maxDepth ?? 6;
     const out: Array<{ id: string; path: string }> = [];
-    const walk = (dirId: string, prefix: string): void => {
+    const walk = (dirId: string, prefix: string, depth: number): void => {
+      if (depth > maxDepth) return;
       for (const dir of this.dirs.values()) {
         if (dir.parentId === dirId) {
           const path = `${prefix}${dir.name}`;
           out.push({ id: dir.id, path });
-          walk(dir.id, `${path}/`);
+          walk(dir.id, `${path}/`, depth + 1);
         }
       }
     };
-    walk(input.directoryId, "");
+    walk(input.directoryId, "", 1);
     return out.sort((a, b) => a.path.localeCompare(b.path));
   }
 
@@ -293,7 +276,10 @@ export class Storage115Simulator implements StorageV2 {
       throw new Error(`SIM_DIR_NOT_FOUND: ${input.directoryId}`);
     }
     // Collect the directory + all descendant dirs, then drop their files + the dirs.
-    const toRemove = [input.directoryId, ...(await this.listSubdirectories({ directoryId: input.directoryId })).map((d) => d.id)];
+    const toRemove = [
+      input.directoryId,
+      ...(await this.listSubdirectories({ directoryId: input.directoryId, maxDepth: Number.MAX_SAFE_INTEGER })).map((d) => d.id),
+    ];
     const removeSet = new Set(toRemove);
     const removed: string[] = [];
     this.spendBudget(toRemove.length);

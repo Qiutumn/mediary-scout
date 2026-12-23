@@ -1,6 +1,6 @@
 # Fork 开发与 OrbStack 部署
 
-上游为 fancydirty/mediary-scout，fork 为 Qiutumn/mediary-scout。开发分支 `feat/telegram-share-import`。
+上游为 fancydirty/mediary-scout，fork 为 Qiutumn/mediary-scout。原开发分支 `feat/telegram-share-import`，合并上游后的分支为 `merge/upstream-main-20261224`。
 
 ## 本机开发
 
@@ -41,11 +41,13 @@ npm run lint
 npm run build:web
 git add <要发布的源码文件>
 git commit
-git push -u origin feat/telegram-share-import
+git push -u origin HEAD
 npm run deploy:orb
 ```
 
 部署脚本要求已提交的源码；不自动拉取上游。它先完整备份、保留旧镜像 `mediary-scout-web:rollback`，构建当前 commit，再替换 web 容器，保留原数据库、端口和认证，最后验证 BUILD_COMMIT 与数据库健康接口。
+
+上游更新助手会检出官方标签，绕过 fork 定制，因此默认关闭，保留在 `official-updater` profile 中。使用本地分支构建。上游调整 PanSou 配置时，另行执行 `docker --context orbstack compose up -d pansou`。本地外挂字幕存放在 `mediary-data` 卷中，现有数据库备份脚本不包含该卷。
 
 回滚网页镜像（不回滚数据库）：
 
@@ -99,6 +101,6 @@ Mac 原生进程使用 `http://127.0.0.1:18765`，OrbStack 容器使用经实际
 
 `.env` 设置随机 `MEDIA_TRACK_AGENT_TOKEN` 启用 API。连接文件 `{ "baseUrl": "http://127.0.0.1:3000", "token": "…" }` 可保存为 `~/.mediary-scout/agent.json`（0600）。Skill 位于 `skills/mediary-share-import`，可复制到 `~/.codex/skills/mediary-share-import`。
 
-完整请求、错误码及命令见 [分享 Skill](../skills/mediary-share-import/SKILL.md) 和 [API](../skills/mediary-share-import/references/api.md)。支持 115、夸克、123、天翼同品牌分享；多作品或多季分享需要明确选择目标。光鸭没有分享转存能力，返回不支持。
+完整请求、错误码及命令见 [分享 Skill](../skills/mediary-share-import/SKILL.md) 和 [API](../skills/mediary-share-import/references/api.md)。支持 115、夸克、123、天翼同品牌分享；多作品或多季分享需要明确选择目标。本地指定链接入口暂不支持光鸭和 UC，普通搜索获取支持六盘。
 
-导入仅使用用户指定分享，不替换为 PanSou 搜索结果。队列、网盘执行器、媒体目录、字幕和落盘验证复用原流程。仅分享导入增加视频规范命名和同名字幕同步，普通搜索获取继续保留原文件名。
+指定链接导入只使用所选网盘，容量不足、解绑或冻结时不会切换至同品牌的其他账号。导入仅使用用户指定分享，不替换为 PanSou 搜索结果。队列、网盘执行器、媒体目录、字幕和落盘验证复用原流程。仅分享导入增加视频规范命名和同名字幕同步，普通搜索获取继续保留原文件名。

@@ -18,8 +18,8 @@
 import type { PackageTreeFile, ResourceCandidate, TransferAttempt, TransferStatus, VerifiedFile } from "./domain.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
 import { isPan123AuthError } from "./pan123-client.js";
-import type { Pan123Client, Pan123Item } from "./pan123-client.js";
-import type { StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import type { Pan123Client, Pan123Item, Pan123OfflineTask } from "./pan123-client.js";
+import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
@@ -111,6 +111,18 @@ export class Pan123StorageExecutor implements StorageExecutor {
     this.offlineTaskPollMaxPolls = options.offlineTaskPollMaxPolls ?? 60;
     this.offlineTaskPollIntervalMs = options.offlineTaskPollIntervalMs ?? 3000;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
+    if (typeof (this.client as { getSpace?: () => Promise<{ totalBytes: number; usedBytes: number } | null> }).getSpace !== "function") {
+      return null;
+    }
+    return this.client.getSpace();
+  }
+
+  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+    // 123Pan CDN links are UA-agnostic (supportsRedirect=true); API/dispatch uses fixed browser UA.
+    return this.client.getDownloadUrl({ fileId: input.fileId });
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
@@ -688,4 +700,8 @@ function stringValue(value: unknown): string {
     return String(value);
   }
   return "";
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

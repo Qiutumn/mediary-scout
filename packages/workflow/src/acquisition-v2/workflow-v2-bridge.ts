@@ -14,7 +14,8 @@ import {
   type TransferAttempt,
   type WorkflowStatus,
 } from "../domain.js";
-import { buildSeasonReport, buildSeriesReport, formatReportPushText } from "../notification-report.js";
+import { buildReplacementReport, buildSeasonReport, buildSeriesReport, formatReportPushText } from "../notification-report.js";
+import { appliedSelectionPreference } from "../selection-preference.js";
 import { classifyTransferBlock } from "./transfer-block.js";
 import { classifySearchSourceFault } from "./search-source-fault.js";
 import type { RunAcquisitionV2WorkflowResult } from "./workflow-v2.js";
@@ -41,7 +42,9 @@ function sizeInput(input: { fileCount?: number; totalBytes?: number }): {
     : {};
 }
 
-export type V2BridgeMode = "type2" | "series" | "type3";
+/** `replace` = a replace_request run (user message): multi-season like `series`, but
+ *  its notification reports what was replaced, never "入库". */
+export type V2BridgeMode = "type2" | "series" | "type3" | "replace" | "staging_recovery";
 
 export interface V2BridgeSeasonIntent {
   seasonNumber: number;
@@ -69,6 +72,10 @@ export interface BridgedV2Result {
   notification: NotificationEvent;
   notifications: NotificationEvent[];
   auditEvents: AuditEvent[];
+  /** Drives on which season target directories were materialized during this run. */
+  touchedTargetDrives?: RunAcquisitionV2WorkflowResult["touchedTargetDrives"];
+  /** Present only on a replace_request run (attached by runTvAcquisitionV2). */
+  replacement?: RunAcquisitionV2WorkflowResult["replacement"];
 }
 
 export function bridgeV2WorkflowToResult(input: {
@@ -78,6 +85,8 @@ export function bridgeV2WorkflowToResult(input: {
   v2: RunAcquisitionV2WorkflowResult;
   workflowRunId: string;
   now: () => string;
+  /** Persisted proof that this season's 追完 was already published on a drive. */
+  completionAlreadyNotified?: boolean;
 }): BridgedV2Result {
   const { title, v2, workflowRunId } = input;
   const obtainedSet = new Set(v2.obtained);
@@ -97,12 +106,17 @@ export function bridgeV2WorkflowToResult(input: {
   // 下载配额不足 / 登录过期 / 非 VIP), report an honest "转存失败:<原因>" instead of
   // "暂未找到资源" — the resource exists, the account is blocked.
   const transferBlock = classifyTransferBlock(v2.outcome.transferAttempts);
-  const transferBlockReason = status === "no_coverage" && transferBlock ? transferBlock.reason : null;
+  // A replace run over a complete library is never "no_coverage" by episode count, yet
+  // a blocked transfer is still the honest reason nothing new landed.
+  const nothingLanded = status === "no_coverage" || input.mode === "replace";
+  const transferBlockReason = nothingLanded && transferBlock ? transferBlock.reason : null;
   // 同一条教义在更早一层:搜索源本轮全程故障时,一个候选都取不回来,集数算术
   // 于是判 no_coverage、用户读到「暂未找到可用资源」—— 真实案例里这样持续了
   // 6 天。判定读 sandbox 写下的结构化审计事件,不猜(见 classifySearchSourceFault)。
   const sourceFault = classifySearchSourceFault(v2.auditEvents);
-  const searchSourceFaultReason = status === "no_coverage" && sourceFault ? sourceFault.reason : null;
+  const searchSourceFaultReason = nothingLanded && sourceFault ? sourceFault.reason : null;
+
+  const selectionPreference = appliedSelectionPreference(v2.auditEvents);
 
   const notification = buildNotification({
     title,
@@ -114,10 +128,28 @@ export function bridgeV2WorkflowToResult(input: {
     newlyObtainedCodes,
     workflowRunId,
     now: input.now,
-    ...(v2.landedFileCount !== undefined && v2.landedBytes !== undefined
+    ...(selectionPreference ? { selectionPreference } : {}),
+    ...(v2.replacement ? { replacementResults: v2.replacement.results } : {}),
+    // A replace run's directories hold old + new files: a landed size would double-count.
+    ...(input.mode !== "replace" && v2.landedFileCount !== undefined && v2.landedBytes !== undefined
       ? { fileCount: v2.landedFileCount, totalBytes: v2.landedBytes }
       : {}),
   });
+  // Completion is graded from the account-wide obtained union, but each drive has
+  // its own season row. After one drive announces 追完, lagging active rows on the
+  // other drives can be reconciled to completed on later sweeps with no episode
+  // delta at all. Persist that state transition, but do not publish the same
+  // milestone again (走马上任: 115 on 11-19, then empty 追完 on 123 and UC).
+  // A finale that lands this sweep always has newlyObtained entries and notifies.
+  // A zero-delta completion (provider-ahead, a silent recovery, or a lagging
+  // drive row) is silenced only when persisted history proves this season's
+  // milestone was already published; otherwise even the first zero-delta
+  // completion remains visible.
+  const redundantCompletion =
+    input.mode === "type3" &&
+    input.completionAlreadyNotified === true &&
+    notification.kind === "tracking_completed" &&
+    notification.report?.newlyObtained.length === 0;
 
   return {
     status,
@@ -126,8 +158,10 @@ export function bridgeV2WorkflowToResult(input: {
     decisions: v2.outcome.decisions,
     transferAttempts: v2.outcome.transferAttempts,
     notification,
-    notifications: [notification],
+    // Leftover recovery and redundant per-drive graduations reconcile silently.
+    notifications: input.mode === "staging_recovery" || redundantCompletion ? [] : [notification],
     auditEvents: v2.auditEvents,
+    ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
   };
 }
 
@@ -241,10 +275,41 @@ function buildNotification(input: {
   now: () => string;
   fileCount?: number;
   totalBytes?: number;
+  selectionPreference?: string;
+  /** replace mode: the per-episode outcome of the user's request. */
+  replacementResults?: Array<{ episode: string; outcome: "replaced" | "not_found" }>;
 }): NotificationEvent {
   const { title, mode, seasons, status, workflowRunId } = input;
   const noCoverage = status === "no_coverage";
-  const titleMeta = { posterPath: title.posterPath ?? null, tmdbId: title.tmdbId, mediaType: title.type, year: title.year };
+  const titleMeta = {
+    posterPath: title.posterPath ?? null,
+    tmdbId: title.tmdbId,
+    mediaType: title.type,
+    year: title.year,
+    ...(input.selectionPreference ? { selectionPreference: input.selectionPreference } : {}),
+  };
+
+  if (mode === "replace") {
+    const report = buildReplacementReport({
+      titleName: title.title,
+      movie: false,
+      results: input.replacementResults ?? [],
+      newlyObtained: input.newlyObtainedCodes,
+      transferBlockReason: input.transferBlockReason ?? null,
+      searchSourceFaultReason: input.searchSourceFaultReason ?? null,
+      meta: titleMeta,
+    });
+    return {
+      id: `notification_${workflowRunId}`,
+      workflowRunId,
+      kind: report.status === "failed" ? "transfer_failed" : "replacement_done",
+      title: report.titleName,
+      body: formatReportPushText(report),
+      createdAt: input.now(),
+      trigger: "user",
+      report,
+    };
+  }
 
   if (mode === "series") {
     const report = buildSeriesReport({
