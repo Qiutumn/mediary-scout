@@ -419,7 +419,10 @@ export async function getTitleHubView(
   const airing = aggregateAiring(seasons);
 
   const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
-    (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
+    (snapshot) =>
+      snapshot.title.tmdbId === tmdbId &&
+      snapshot.title.type !== "movie" &&
+      isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
   );
 
   return {
@@ -435,13 +438,8 @@ export async function getTitleHubView(
   };
 }
 
-/**
- * The detail entry the title page calls: a movie returns a single-status
- * MovieHubView (fixing the "没有找到这部剧" dead end for films), everything else
- * the season-shaped TitleHubView. Tracked movies resolve from the DB with no
- * TMDB round-trip; an untracked title falls through to the TV hub, then to a
- * TMDB movie lookup.
- */
+/** Movie and TV ids are separate TMDB namespaces. Only legacy links without
+ *  a type may probe both, even when the requested metadata is unavailable. */
 export async function getDetailView(
   tmdbId: number,
   storageId?: string,
@@ -449,6 +447,9 @@ export async function getDetailView(
   options?: { allowProxyStreams?: boolean },
 ): Promise<DetailView | null> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
+  if (typeHint === "tv" || typeHint === "anime") {
+    return getTitleHubView(tmdbId, storageId, { allowProxyStreams });
+  }
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
@@ -461,7 +462,10 @@ export async function getDetailView(
   if (movieStates.length > 0) {
     const movieState = movieStates[0]!;
     const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
-      (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
+      (snapshot) =>
+        snapshot.title.tmdbId === tmdbId &&
+        snapshot.title.type === "movie" &&
+        isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
     );
     let obtained = movieStates.some((s) => s.episodes.some((episode) => episode.obtained));
     const driveBadges: EpisodeDriveBadge[] = [];
@@ -560,34 +564,13 @@ export async function getDetailView(
     });
   }
 
-  // Untracked title: TMDB's movie/tv id namespaces collide (movie 278 ≠ tv 278).
-  // The detail page can't guess which; the card carries `typeHint`. When it says
-  // movie, resolve the MOVIE namespace FIRST — otherwise the season-shaped hub's
-  // TMDB tv lookup spuriously matches an unrelated show with the same numeric id.
-  const untrackedMovie = async (): Promise<DetailView | null> => {
-    const movieTarget = await movieTargetFromTmdbId(tmdbId);
-    if (!movieTarget) {
-      return null;
-    }
-    // Untracked stays untracked even if unreleased — `reserved` means tracked + waiting.
-    return movieHubViewFromTitle(movieTarget.title, "untracked", false, false);
-  };
-
-  if (typeHint === "movie") {
-    const movie = await untrackedMovie();
-    if (movie) {
-      return movie;
-    }
+  if (typeHint === undefined) {
+    const tv = await getTitleHubView(tmdbId, storageId, { allowProxyStreams });
+    if (tv) return tv;
   }
 
-  // Season-shaped (tv/anime) hub — same drive scope. Covers tracked tv + TMDB tv target.
-  const tv = await getTitleHubView(tmdbId, storageId, { allowProxyStreams });
-  if (tv) {
-    return tv;
-  }
-
-  // Last resort: a movie known to TMDB (e.g. no typeHint).
-  return untrackedMovie();
+  const movieTarget = await movieTargetFromTmdbId(tmdbId);
+  return movieTarget ? movieHubViewFromTitle(movieTarget.title, "untracked", false, false) : null;
 }
 
 function movieHubViewFromTitle(

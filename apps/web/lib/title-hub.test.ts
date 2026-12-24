@@ -117,3 +117,73 @@ describe("getInProgressTitles", () => {
     expect(inProgress.find((t) => t.tmdbId === 7)).toMatchObject({ title: "Fresh", posterPath: "/p7.jpg" });
   });
 });
+
+describe("getDetailView keeps TMDB movie and TV ids separate", () => {
+  const movie: MediaTitle = {
+    ...title(333, "好莱坞有个宝莱坞"), id: "tmdb_movie_333", type: "movie", year: 2002,
+  };
+  const movieLookup = vi.fn(async (): Promise<{ title: MediaTitle; keyword: string } | null> =>
+    ({ title: movie, keyword: movie.title }));
+  let repo: InMemoryWorkflowRepository;
+  let hub: typeof import("./title-hub");
+
+  beforeEach(async () => {
+    vi.resetModules();
+    repo = new InMemoryWorkflowRepository();
+    movieLookup.mockClear();
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    vi.doMock("./workflow-runtime", () => ({
+      getWorkflowRepository: () => repo,
+      getActiveWorkspaceScope: async () => scope,
+      ensureDemoSeeded: async () => {},
+      getAccountScopedSettings: () => ({}),
+      getCurrentAccountId: async () => scope.accountId,
+      getTmdbAccesses: async () => [{ baseURL: "https://tmdb.test" }],
+      movieTargetFromTmdbId: movieLookup,
+    }));
+    hub = await import("./title-hub");
+    return () => {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      vi.doUnmock("./workflow-runtime");
+    };
+  });
+
+  it.each(["tv", "anime"] as const)("never serves movie 333 when %s details are unavailable", async kind => {
+    const lookup = vi.fn(async () => Response.json({ id: 333, name: "大长今", seasons: [] }));
+    vi.stubGlobal("fetch", lookup);
+    const detail = await hub.getDetailView(333, undefined, kind);
+    expect(lookup).toHaveBeenCalledWith(expect.stringContaining("/tv/333"), expect.anything());
+    expect(detail).toBeNull();
+    expect(movieLookup).not.toHaveBeenCalled();
+  });
+
+  it("opens 大长今 even if movie 333 is in the library and being acquired", async () => {
+    await saveRun(repo, movie, season(movie, 1), { id: "film", kind: "movie_init", status: "running", obtained: false });
+    vi.stubGlobal("fetch", async () => Response.json({
+      id: 333, name: "大长今", first_air_date: "2003-09-15",
+      seasons: [{ season_number: 1, episode_count: 54 }],
+    }));
+    expect(await hub.getDetailView(333, undefined, "tv")).toMatchObject({
+      kind: "tv", title: "大长今", year: 2003, acquiring: false, seasons: [{ totalEpisodes: 54 }],
+    });
+    expect((await hub.getDetailView(333, undefined, "movie"))?.kind).toBe("movie");
+  });
+
+  it("does not substitute a tracked series when the requested movie is absent", async () => {
+    const show = title(333, "大长今");
+    await saveRun(repo, show, season(show, 1), { id: "show", kind: "type2_init", status: "succeeded", obtained: true });
+    movieLookup.mockResolvedValueOnce(null);
+    const lookup = vi.fn(async () => Response.json({ id: 333, seasons: [] }));
+    vi.stubGlobal("fetch", lookup);
+    expect(await hub.getDetailView(333, undefined, "movie")).toBeNull();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(movieLookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves movie fallback for legacy links without a type", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ id: 333, seasons: [] }));
+    expect(await hub.getDetailView(333)).toMatchObject({ kind: "movie", title: movie.title });
+  });
+});

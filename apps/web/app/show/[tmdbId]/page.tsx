@@ -191,8 +191,8 @@ async function ShowContent({
         <div className="quiet-state">
           <BackLink label={backLabel} fallbackHref={backHref} />
           <TriangleAlert size={24} aria-hidden />
-          <strong>没有找到这部影片</strong>
-          <span>回到搜索页重新查找。</span>
+          <strong>暂时无法加载作品详情</strong>
+          <span>请稍后刷新页面重试。</span>
         </div>
       )}
       <GitHubNameplate />
