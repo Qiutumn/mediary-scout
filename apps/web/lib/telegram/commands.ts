@@ -1,4 +1,5 @@
 import { parseSuppliedShare } from "@media-track/workflow";
+import { extractShareCode, stripSensitiveText } from "../share-text";
 import type { ShareImportInput } from "../share-import";
 
 export const BOT_DRIVES = { quark: "夸克", pan115: "115" } as const;
@@ -49,7 +50,7 @@ export type Request =
 
 export type Candidate =
   | { type: "tv" | "movie"; tmdbId: number; title: string; year?: number | null }
-  | { type: "title"; title: string; season?: number }
+  | { type: "title"; title: string; season?: number; year?: number }
   | { type: "season"; season: number }
   | { type: "storage"; storageId: string; label: string }
   | { type: "auto"; label: string };
@@ -75,9 +76,8 @@ export function parseImportMessage(text: string): ShareImportInput {
   const [url, ...options] = text.replace(/^\/import(?:@\w+)?\s*/i, "").split(/\s*\|\s*/);
   const input: ShareImportInput = { url: url?.trim() ?? "" };
   for (const option of options) {
-    const code = /(?:^|\s)(?:提取码|访问码|密码|pwd|passcode|password)\s*[:：=]?\s*([a-z0-9]{1,32})(?=\s|$)/i.exec(option);
-    if (code) input.password = code[1]!;
-    const part = code ? option.replace(code[0], "").trim() : option;
+    const { part, password } = extractShareCode(option);
+    if (password) input.password = password;
     const target = /^(movie|tv):(\d+)$/i.exec(part);
     const season = /^s(\d+)$/i.exec(part);
     if (target) {
@@ -105,16 +105,12 @@ export function normalizedShare(input: ShareImportInput): ShareImportInput | nul
 export const INVALID_SHARE = "请一次发送一个夸克或 115 的 HTTPS 分享链接，可附提取码。";
 const INVALID_SEARCH = "请发送片名，可加季数、年份或网盘。例如 /get 大长今 S1 | 2003 | 夸克";
 
-function looksSensitive(value: string) {
-  return /(?:[a-z][a-z0-9+.-]*:\/\/|(?:^|\s)(?:[a-z0-9-]+\.)+[a-z]{2,}\/|magnet:\?|提取码|访问码|(?:密码|pwd|passcode|password|cookie|token)\s*[:：=])/i.test(value);
-}
-
 export function parseRequest(text: string): Request | BotResult {
   if (/^\/import(?:@\w+)?(?:\s|$)/i.test(text) || /https?:\/\//i.test(text)) {
     // A second link after a pipe must not become a query sent to TMDB.
     if ((text.match(/https?:\/\//gi) ?? []).length !== 1) return { text: INVALID_SHARE };
     const input = parseImportMessage(text);
-    if (input.query && looksSensitive(input.query)) return { text: INVALID_SHARE };
+    if (input.query && stripSensitiveText(input.query) !== input.query) return { text: INVALID_SHARE };
     if (input.season !== undefined && (input.season < 1 || input.season > 200 || input.type === "movie")) {
       return { text: "剧集季数需在 1 到 200 之间，电影请省略季数。" };
     }
@@ -146,7 +142,7 @@ export function parseRequest(text: string): Request | BotResult {
     if (input.type === "movie" || input.season < 1 || input.season > 200) return { text: INVALID_SEARCH };
     input.type = "tv";
   }
-  if (looksSensitive(input.query)) return { text: INVALID_SHARE };
+  if (stripSensitiveText(input.query) !== input.query) return { text: INVALID_SHARE };
   if (!input.query || input.query.length > 200 || /[\r\n]/.test(input.query)) {
     return { text: INVALID_SEARCH };
   }
@@ -164,6 +160,7 @@ export function selectCandidate(request: Request, choice: Candidate): Request | 
       break;
     case "title":
       request.input.query = choice.title;
+      if (choice.year) request.input.year = choice.year;
       if (choice.season) {
         request.input.season = choice.season;
         request.input.type = "tv";

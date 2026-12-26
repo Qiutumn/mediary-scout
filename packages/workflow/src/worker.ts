@@ -36,7 +36,7 @@ import {
 import { isFreeLlmPreset } from "./agent-model.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
 import { formatReportPushText } from "./notification-report.js";
-import { isMovieUnreleased } from "./domain.js";
+import { acquisitionConstraints, isMovieUnreleased } from "./domain.js";
 import {
   runMovieAcquisitionV2AndPersist,
   runSeriesInitializationV2AndPersist,
@@ -590,8 +590,7 @@ export async function runQueuedType2Workflow(input: {
       // finishedAt is stamped post-run inside the persist step (see runner-v2),
       // so it reflects actual completion, not the claim time.
       workflowRun: {
-        ...(claimed.workflowRun.allowedStorageIds ? { allowedStorageIds: claimed.workflowRun.allowedStorageIds } : {}),
-        ...(claimed.workflowRun.suppliedShare ? { suppliedShare: claimed.workflowRun.suppliedShare } : {}),
+        ...acquisitionConstraints(claimed.workflowRun),
         id: claimed.workflowRun.id,
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
@@ -1393,8 +1392,7 @@ export async function runQueuedMovieAcquisition(input: {
           : { titleResearch: deps.titleResearch }),
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
       workflowRun: {
-        ...(claimed.workflowRun.allowedStorageIds ? { allowedStorageIds: claimed.workflowRun.allowedStorageIds } : {}),
-        ...(claimed.workflowRun.suppliedShare ? { suppliedShare: claimed.workflowRun.suppliedShare } : {}),
+        ...acquisitionConstraints(claimed.workflowRun),
         id: claimed.workflowRun.id,
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
@@ -1522,7 +1520,7 @@ export async function runQueuedSeriesInitialization(input: {
           : { titleResearch: deps.titleResearch }),
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
       workflowRun: {
-        ...(claimed.workflowRun.suppliedShare ? { suppliedShare: claimed.workflowRun.suppliedShare } : {}),
+        ...acquisitionConstraints(claimed.workflowRun),
         id: claimed.workflowRun.id,
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,

@@ -20,7 +20,8 @@ describe("Telegram authorization and durable delivery", () => {
     const { bot, runtime, call, update } = setup();
     const group = update("https://pan.quark.cn/s/abc"); group.message!.chat.type = "group";
     const stranger = update("/get movie"); stranger.message!.from!.id = 999;
-    await bot.handle(group); await bot.handle(stranger);
+    const missingId = update("/get movie"); Reflect.deleteProperty(missingId.message!.from!, "id");
+    await bot.handle(group); await bot.handle(stranger); await bot.handle(missingId);
     expect(runtime.importShare).not.toHaveBeenCalled(); expect(runtime.acquire).not.toHaveBeenCalled(); expect(call).not.toHaveBeenCalled();
   });
   it("survives send failure + restart without re-enqueuing; notifies completion", async () => {
@@ -286,6 +287,30 @@ describe("Telegram inline choices", () => {
       { gateway: true });
     await expect(transport("sendMessage", {})).rejects.toMatchObject({ requestId: "unknown" });
     await expect(transport("sendMessage", {})).rejects.toThrow(/^Telegram API 失败 \(403\)$/);
+  });
+
+  it.each(["receipt", "pending"])("does not use a redelivered number for a later step after failing a %s write", async failure => {
+    const f = fixture();
+    vi.mocked(f.runtime.acquire).mockImplementation(async input => {
+      if (!input.tmdbId) return { text: "选片", candidates: [{ type: "tv", tmdbId: 3, title: "片名" }] };
+      if (!input.season) return { text: "选季", candidates: [{ type: "season", season: 2 }] };
+      return { text: "已提交", workflowRunId: "wrong" };
+    });
+    await f.bot.handle(f.send("片名"));
+    const write = f.runtime.set;
+    let fail = true;
+    f.runtime.set = async (key, value) => {
+      if (fail && key.includes("_" + failure)) {
+        fail = false;
+        throw new Error("database unavailable");
+      }
+      await write(key, value);
+    };
+    const message = f.send("1", 2);
+    await expect(f.bot.handle(message)).rejects.toThrow("database unavailable");
+    await f.create().handle(message);
+    expect(f.call).toHaveBeenLastCalledWith("sendMessage", expect.objectContaining({ text: expect.stringContaining("选季") }));
+    expect(vi.mocked(f.runtime.acquire).mock.calls.some(([request]) => request.season)).toBe(false);
   });
 
   it("keeps checking other recipients when one status query fails", async () => {

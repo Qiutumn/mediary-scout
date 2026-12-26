@@ -1,5 +1,6 @@
 import {
   DEFAULT_ACCOUNT_ID,
+  acquisitionConstraints,
   type AcquisitionSeasonScope,
   type AuditEvent,
   type EpisodeCopy,
@@ -785,8 +786,7 @@ async function persistSingleSeason(input: {
     title: input.title,
     season: seasonResult.season,
     workflowRun: {
-      ...(input.workflowRun.allowedStorageIds ? { allowedStorageIds: input.workflowRun.allowedStorageIds } : {}),
-      ...(input.workflowRun.suppliedShare ? { suppliedShare: input.workflowRun.suppliedShare } : {}),
+      ...acquisitionConstraints(input.workflowRun),
       id: input.workflowRun.id,
       kind: input.kind,
       status: input.bridged.status,
@@ -1768,8 +1768,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     season: result.season,
     workflowRun: {
       ...run,
-      ...(input.workflowRun.allowedStorageIds ? { allowedStorageIds: input.workflowRun.allowedStorageIds } : {}),
-      ...(input.workflowRun.suppliedShare ? { suppliedShare: input.workflowRun.suppliedShare } : {}),
+      ...acquisitionConstraints(input.workflowRun),
       id: input.workflowRun.id,
       kind: input.userRequest ? "replace_request" : "movie_init",
       trackedSeasonId: result.season.id,

@@ -507,11 +507,23 @@ export interface PackageTreeFile {
   sizeBytes: number;
 }
 
-/** Identity + lifecycle timestamps a runner threads through a persisted workflow run. */
-export interface WorkflowRunMetadata {
+interface AcquisitionConstraints {
   /** Explicit acquisition destinations captured at enqueue time. Missing = account defaults. */
   allowedStorageIds?: readonly string[];
   suppliedShare?: import("./share-source.js").SuppliedShare;
+}
+
+/** Only copy durable source/destination constraints between queue, worker and
+ * result. Never spread an entire run over fresh status or progress fields. */
+export function acquisitionConstraints({ allowedStorageIds, suppliedShare }: AcquisitionConstraints): AcquisitionConstraints {
+  return {
+    ...(allowedStorageIds ? { allowedStorageIds } : {}),
+    ...(suppliedShare ? { suppliedShare } : {}),
+  };
+}
+
+/** Identity + lifecycle timestamps a runner threads through a persisted workflow run. */
+export interface WorkflowRunMetadata extends AcquisitionConstraints {
   id: string;
   startedAt: string;
   finishedAt: string | null;

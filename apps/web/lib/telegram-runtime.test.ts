@@ -7,6 +7,8 @@ const tv = { mediaType: "tv", tmdbId: 333, title: "大长今", originalTitle: "�
 const movie = { ...tv, mediaType: "movie", originalTitle: "大长今", year: 2020 };
 const search = vi.fn();
 const preview = vi.fn();
+const createExecutor = vi.fn(() => ({ getSpace: async () => null }));
+const providers = vi.fn();
 const getTvDetails = vi.fn();
 let repo: WorkflowRepository;
 
@@ -35,6 +37,8 @@ beforeEach(async () => {
   });
   vi.doMock("@media-track/workflow", async () => ({
     ...await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow"),
+    createExecutorForBrand: createExecutor,
+    allowedResourceTypesForProviders: providers,
     createTmdbSearchProvider: () => ({ searchMedia: search }),
     createTmdbMetadataProvider: () => ({
       getTvDetails,
@@ -135,6 +139,26 @@ describe("Telegram title search and acquisition scope", () => {
     expect(await active()).toHaveLength(0);
   });
 
+  it("restricts resource source assembly and capacity probes before the worker touches a sibling", async () => {
+    vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", "115");
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "pansou");
+    vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "vercel-ai");
+    providers.mockReturnValue({ kinds: ["pansou-quark"], allowedTypes: ["quark"] });
+    const { send, active } = await fixture();
+    await send("/import https://pan.quark.cn/s/share | movie:333");
+    const [run] = await active();
+    const resolver = (await import("./workflow-runtime")).buildAccountContextResolver();
+    const ctx = await resolver(owner, run!.connectedStorageId, run!.workflowRun.allowedStorageIds);
+    expect(ctx.drives?.map(d => d.storageId)).toEqual(["q"]);
+    expect(providers).toHaveBeenCalledWith(["quark"]);
+    expect(createExecutor).toHaveBeenCalled();
+    for (const args of createExecutor.mock.calls) expect(args).toMatchObject([{ provider: "quark" }]);
+    await repo.setConnectedStorageStatus("q", "frozen", "offline", new Date().toISOString());
+    createExecutor.mockClear();
+    await expect(resolver(owner, "q", ["q"])).rejects.toThrow("指定网盘不可用");
+    expect(createExecutor).not.toHaveBeenCalled();
+  });
+
   it("shows cached capacity only while it is fresh", async () => {
     const { send } = await fixture();
     await repo.upsertDriveSpaceCache?.({ storageId: "p", totalBytes: 10 * 1024 ** 3, usedBytes: 0, probedAt: new Date().toISOString() });
@@ -171,8 +195,58 @@ describe("Telegram title search and acquisition scope", () => {
 });
 
 describe("Telegram share imports", () => {
+  it("applies an inferred season before exact matches and truncation, even when a movie has the same name", async () => {
+    const { send, active } = await fixture();
+    const films = Array.from({ length: 6 }, (_, i) => ({ ...movie, title: `电影 ${i}`, originalTitle: `电影 ${i}` }));
+    search.mockResolvedValue([movie, ...films, { ...tv, title: "大长今特别版" }]);
+    const response = await send("https://pan.quark.cn/s/inferred");
+    expect(response).toContain("大长今特别版");
+    expect(response).not.toContain("电影");
+    expect(await active()).toHaveLength(0);
+    await send("1");
+    expect(await active()).toMatchObject([{ season: { seasonNumber: 2 }, title: { type: "tv" } }]);
+  });
+
+  it("redacts passcodes in shared filenames and account display names", async () => {
+    const { send } = await fixture();
+    await addDrive("p2", "pan115", "主盘 pwd=secret");
+    expect(await send("/drives")).not.toContain("secret");
+    preview.mockResolvedValue([{ file_name: "大长今 pwd=secret.mkv" }, { file_name: "另一部.mkv" }]);
+    expect(await send("https://pan.quark.cn/s/hints")).not.toContain("secret");
+  });
+
+  it("keeps multiple unlabeled accounts distinct in the same priority order without leaking the UID", async () => {
+    const { send, active } = await fixture();
+    await addDrive("test-account-8821", "quark");
+    const rt = await import("./workflow-runtime");
+    await rt.setAccountDriveOrder(owner, ["test-account-8821", "q", "p"], repo);
+    const drives = await send("/drives");
+    expect(drives).toContain("账号 1 · 尾号 8821");
+    expect(drives).toContain("账号 2");
+    expect(drives).not.toContain("test-account");
+    const options = await send("/import https://pan.quark.cn/s/choice | movie:333");
+    expect(options).toContain("1. 夸克（账号 1 · 尾号 8821）");
+    expect(options).toContain("2. 夸克（账号 2）");
+    await send("1");
+    expect(await active()).toMatchObject([{
+      connectedStorageId: "test-account-8821", workflowRun: { allowedStorageIds: ["test-account-8821"] },
+    }]);
+  });
+
+  it("distinguishes same-title shares by year before matching the selected title", async () => {
+    const { send, active } = await fixture();
+    preview.mockResolvedValue([{ file_name: "大长今.2020.mkv" }, { file_name: "大长今.2003.mkv" }]);
+    const options = await send("https://pan.quark.cn/s/both");
+    expect(options).toContain("1. 大长今 · 2020");
+    expect(options).toContain("2. 大长今 · 2003");
+    expect(await active()).toHaveLength(0);
+    await send("2");
+    expect(await active()).toMatchObject([{ title: { type: "tv", year: 2003 } }]);
+  });
+
   it("selects between accounts, keeps the inferred season through TMDB ambiguity and never prints secrets", async () => {
     await addDrive("q2", "quark", "影视盘");
+    search.mockResolvedValue([tv, { ...tv, tmdbId: 3333, year: 2023 }]);
     const { send, sent, active } = await fixture();
     const options = await send("分享 https://pan.quark.cn/s/test 提取码：x123");
     expect(options).toContain("影视盘");

@@ -7,6 +7,7 @@ import {
   type SuppliedShare, type ConnectedStorage, type WorkflowRepository, type MediaSearchCandidate, type MediaTitle, type TrackedSeason,
 } from "@media-track/workflow";
 import { getWorkflowRepository, getAccountScopedSettings, getTmdbAccesses } from "./workflow-runtime";
+import { stripSensitiveText } from "./share-text";
 import { assertNotDemoFromEnv } from "./demo-mode";
 
 export const shareImportSchema = z.object({
@@ -16,6 +17,7 @@ export const shareImportSchema = z.object({
   type: z.enum(["movie", "tv"]).optional(),
   tmdbId: z.number().int().positive().optional(),
   season: z.number().int().min(1).max(200).optional(),
+  year: z.number().int().min(1800).max(2100).optional(),
   storageId: z.string().min(1).max(128).optional(),
 }).strict().refine(x => !x.tmdbId || x.type, { message: "指定 tmdbId 时必须同时指定 type（movie/tv）" });
 export type ShareImportInput = z.infer<typeof shareImportSchema>;
@@ -92,25 +94,30 @@ export async function importShareUnlocked(raw: unknown, accountId: string, overr
 
   let query = input.query;
   let season = input.season;
-  let year: number | undefined;
+  let year = input.year;
   if (!query && !input.tmdbId) {
     let names: string[];
     try { names = await (overrides?.preview ?? previewShareNames)(share, drive); }
     catch { throw new ImportRequestError(422, "无法读取分享内容，请检查链接、提取码和网盘登录状态，或补充 query / tmdbId 与 type。"); }
-    const hints = names.map(mediaHintFromName).filter(h => h.query);
+    const hints = names.map(stripSensitiveText).map(mediaHintFromName).filter(h => h.query);
     const unique = [...new Set(hints.map(h => h.query))];
-    if (unique.length !== 1) throw new ImportRequestError(409, "分享中无法确定唯一作品，请补充 query 或 tmdbId 与 type。", { titles: unique.slice(0, 10) }, { storageId: drive.id, hints });
+    const years = [...new Set(hints.flatMap(h => h.year ? [h.year] : []))];
+    if (unique.length !== 1 || (!year && years.length > 1)) {
+      throw new ImportRequestError(409, "分享中无法确定唯一作品，请补充片名、年份或 TMDB 信息。",
+        { titles: unique.slice(0, 10) }, { storageId: drive.id, hints });
+    }
     query = unique[0]!;
-    year = hints[0]?.year;
+    year ??= years[0];
     const seasons = [...new Set(hints.flatMap(h => h.season ? [h.season] : []))];
     if (!season && seasons.length > 1) throw new ImportRequestError(409, "分享包含多季，请通过 season 指定本次整理的季。", { seasons }, { storageId: drive.id });
     season ??= seasons[0];
   }
   const accesses = await (overrides?.accesses ?? getTmdbAccesses)(getAccountScopedSettings(accountId));
   let tmdbId = input.tmdbId;
-  let type = input.type;
+  // A detected season rules out films before exact-match selection or truncation.
+  let type = input.type ?? (season ? "tv" : undefined);
   if (!tmdbId) {
-    const candidates = (await createTmdbSearchProvider(accesses).searchMedia({ query: query! }))
+    const candidates = (await createTmdbSearchProvider(accesses, { tvDetailsLimit: 0 }).searchMedia({ query: query! }))
       .filter(c => !type || c.mediaType === type).filter(c => !year || c.year === year);
     if (!candidates.length) throw new ImportRequestError(404, "未找到匹配的影视信息，请补充准确片名或 tmdbId。", { candidates: [] });
     const normalize = (s: string) => s.toLocaleLowerCase().replace(/[\s\p{P}]/gu, "");
@@ -133,7 +140,7 @@ export async function importShareUnlocked(raw: unknown, accountId: string, overr
   const episodes = existing?.episodes ?? (type === "movie" ? [] : createEpisodeStates({ trackedSeasonId: targetSeason.id, seasonNumber: targetSeason.seasonNumber, totalEpisodes: targetSeason.totalEpisodes, latestAiredEpisode: targetSeason.latestAiredEpisode }));
   const reservation = await repo.reserveWorkflowRun({
     accountId, connectedStorageId: drive.id, title: target.title, season: existing?.season ?? targetSeason,
-    workflowRun: { id: workflowRunId, kind: type === "movie" ? "movie_init" : "type2_init", status: "queued", trackedSeasonId: targetSeason.id, startedAt: new Date().toISOString(), finishedAt: null, suppliedShare: share,
+    workflowRun: { id: workflowRunId, kind: type === "movie" ? "movie_init" : "type2_init", status: "queued", trackedSeasonId: targetSeason.id, startedAt: new Date().toISOString(), finishedAt: null, suppliedShare: share, allowedStorageIds: [drive.id],
       auditEvents: [{ type: "share_import_queued", message: "用户分享已加入转存与整理队列", data: { provider: share.provider } }] },
     episodes, resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [], blockIfTitleHasActiveRun: true,
   });

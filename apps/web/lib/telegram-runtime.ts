@@ -10,19 +10,29 @@ import { importShare, ImportRequestError, type ShareImportInput } from "./share-
 import {
   BOT_DRIVES, isBotDrive, type BotResult, type Candidate, type SearchInput, type TelegramRuntime,
 } from "./telegram/commands";
-import { describeDrives, describeRun, displayName, driveName, finished, STATUS, type Drive } from "./telegram/views";
+import { displayName, stripSensitiveText } from "./share-text";
+import { describeDrives, describeRun, driveName, finished, STATUS, type Drive } from "./telegram/views";
 
 async function botDrives(repo: WorkflowRepository, owner: string): Promise<Drive[]> {
   const [rows, order] = await Promise.all([repo.listConnectedStorages(owner), getAccountDriveOrder(owner, repo)]);
-  return sortDrivesByOrder(rows, order).flatMap(({ id, provider, label, status }) =>
-    isBotDrive(provider) ? [{ id, provider, label, status }] : []);
+  const sorted = sortDrivesByOrder(rows, order);
+  return sorted.flatMap(({ id, provider, label, status, providerUid }) => {
+    if (!isBotDrive(provider)) return [];
+    const siblings = sorted.filter(d => d.provider === provider);
+    const index = siblings.findIndex(d => d.id === id) + 1;
+    // New connections often have no name. Expose neither the full UID nor
+    // internal storage IDs. Menus and the status view share the same order.
+    const alias = siblings.length > 1 && siblings.some(d => d.id !== id && (d.label?.trim() || "") === (label?.trim() || ""))
+      ? `${label?.trim() || "账号"} ${index}${providerUid.length > 6 ? ` · 尾号 ${providerUid.slice(-4)}` : ""}` : label;
+    return [{ id, provider, label: alias, status }];
+  });
 }
 
 function storageChoice(drive: Pick<Drive, "id" | "provider" | "label">): Candidate {
   return { type: "storage", storageId: drive.id, label: driveName(drive) };
 }
 
-function importConflict(error: ImportRequestError, input: ShareImportInput): BotResult {
+async function importConflict(error: ImportRequestError, input: ShareImportInput, drives: () => Promise<Drive[]>): Promise<BotResult> {
   const { storages, titles, seasons, candidates, workflowRunId } = error.details;
   const resumeInput = { ...input };
   if (error.resume) {
@@ -32,20 +42,25 @@ function importConflict(error: ImportRequestError, input: ShareImportInput): Bot
   const resume = { kind: "import" as const, input: resumeInput };
   if (storages) {
     if (input.storageId) return { text: "指定的网盘不可用或与链接不匹配，请用 /drives 检查后重发。" };
-    const options = storages.flatMap(({ id, label, provider }) =>
-      isBotDrive(provider) ? [storageChoice({ id, label, provider })] : []);
+    const compatible = new Set(storages.map(d => d.id));
+    const options = (await drives()).filter(d => d.status === "active" && compatible.has(d.id)).map(storageChoice);
     return options.length
       ? { text: "选择接收分享的网盘", candidates: options }
       : { text: "没有可用的同品牌网盘，请用 /drives 检查连接。" };
   }
   if (titles?.length) {
-    const options: Candidate[] = [];
-    for (const title of titles) {
-      const numbers = new Set(error.resume?.hints?.filter(h => h.query === title && h.season).map(h => h.season));
-      if (!numbers.size || input.season) options.push({ type: "title", title });
-      else for (const season of numbers) if (season) options.push({ type: "title", title, season });
+    const options = new Map<string, Candidate>();
+    for (const hint of error.resume?.hints ?? []) {
+      const title = stripSensitiveText(hint.query);
+      if (!title || !titles.includes(hint.query)) continue;
+      const { year, season } = hint;
+      const key = JSON.stringify([title, year, input.season ?? season]);
+      options.set(key, {
+        type: "title", title, ...(year ? { year } : {}),
+        ...(season && !input.season ? { season } : {}),
+      });
     }
-    return { text: "分享中有多部作品，选择本次导入的作品", candidates: options, resume };
+    if (options.size) return { text: "选择本次导入的作品", candidates: [...options.values()], resume };
   }
   if (seasons?.length) {
     return { text: "选择导入的季", candidates: seasons.map(season => ({ type: "season", season })), resume };
@@ -141,7 +156,7 @@ export async function createTelegramRuntime(): Promise<TelegramRuntime> {
           workflowRunId: result.workflowRunId, terminal,
         };
       } catch (error) {
-        if (error instanceof ImportRequestError) return importConflict(error, input);
+        if (error instanceof ImportRequestError) return importConflict(error, input, drives);
         return { text: "导入暂时失败，请检查网盘和影视信息配置后重试。" };
       }
     },

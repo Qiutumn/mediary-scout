@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { displayName } from "./views";
+import { displayName } from "../share-text";
 import {
   HELP, INVALID_SHARE, normalizedShare, parseRequest, selectCandidate,
   type BotResult, type Candidate, type Request, type TelegramRuntime,
@@ -7,6 +7,7 @@ import {
 
 type Button = { text: string; callback_data: string };
 export type Reply = Pick<BotResult, "text" | "workflowRunId" | "terminal"> & { keyboard?: Button[][] };
+export type DialogStep = Reply & { pending?: Pending | null };
 export type UserInput = { text: string } | { callback: string };
 
 type Pending = Request & {
@@ -40,7 +41,8 @@ function choiceLabel(choice: Candidate): string {
   switch (choice.type) {
     case "auto":
     case "storage": return choice.label;
-    case "title": return choice.season ? `${displayName(choice.title)} · 第 ${choice.season} 季` : displayName(choice.title);
+    case "title":
+      return [displayName(choice.title), choice.year, choice.season ? `第 ${choice.season} 季` : ""].filter(Boolean).join(" · ");
     case "season": return `第 ${choice.season} 季`;
     case "tv":
     case "movie": return `${displayName(choice.title)} · ${choice.year || "年份未知"} · ${choice.type === "tv" ? "剧集" : "电影"}`;
@@ -72,7 +74,14 @@ function renderChoices(pending: Pending, page = 0): Reply {
 export class TelegramDialog {
   constructor(private readonly runtime: TelegramRuntime, private readonly state: BotState) {}
 
-  async respond(session: string, input: UserInput): Promise<Reply> {
+  /** Called only after the receipt is durable. Reapplying the same step after
+   * a crash is safe, including a numeric reply that opens a second menu. */
+  async apply(session: string, step: DialogStep): Promise<void> {
+    if (step.pending !== undefined) await this.state.write(`pending_${session}`, step.pending);
+    if (step.workflowRunId) await this.state.write(`latest_${session}`, step.workflowRunId);
+  }
+
+  async respond(session: string, input: UserInput): Promise<DialogStep> {
     const key = `pending_${session}`;
     const latest = `latest_${session}`;
     const callback = "callback" in input ? input.callback : "";
@@ -95,12 +104,10 @@ export class TelegramDialog {
       const pending = await this.state.read<Pending | null>(key, null);
       if (action && action[1] !== pending?.nonce) return { text: EXPIRED };
       if (cancel || action?.[2] === "cancel") {
-        await this.state.write(key, null);
-        return { text: pending ? "已退出选择。已提交的任务不受影响。" : "当前没有待选项。" };
+        return { pending: null, text: pending ? "已退出选择。已提交的任务不受影响。" : "当前没有待选项。" };
       }
       if (!pending || pending.expires <= Date.now()) {
-        if (pending) await this.state.write(key, null);
-        return { text: EXPIRED };
+        return { pending: null, text: EXPIRED };
       }
       if (action?.[2]?.startsWith("p")) return renderChoices(pending, Number(action[2].slice(1)));
       const selected = pending.candidates[Number(action?.[2] ?? choose?.[1]) - 1];
@@ -116,10 +123,7 @@ export class TelegramDialog {
     if (request.kind === "import") {
       // Recheck legacy selections after upgrades and normalize forwarded links.
       const share = normalizedShare(request.input);
-      if (!share) {
-        await this.state.write(key, null);
-        return { text: INVALID_SHARE };
-      }
+      if (!share) return { pending: null, text: INVALID_SHARE };
       request.input = share;
     }
     const result = request.kind === "import"
@@ -130,11 +134,8 @@ export class TelegramDialog {
         ...(result.resume ?? request), nonce: randomBytes(8).toString("hex"), prompt: result.text,
         candidates: result.candidates, expires: Date.now() + 30 * 60_000,
       };
-      await this.state.write(key, pending);
-      return renderChoices(pending);
+      return { ...renderChoices(pending), pending };
     }
-    await this.state.write(key, null);
-    if (result.workflowRunId) await this.state.write(latest, result.workflowRunId);
-    return { ...result, keyboard: menu };
+    return { ...result, keyboard: menu, pending: null };
   }
 }

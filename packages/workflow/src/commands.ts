@@ -1,4 +1,5 @@
 import {
+  acquisitionConstraints,
   createEpisodeStates,
   movieAnchorSeason,
   type AcquisitionSeasonScope,
@@ -66,7 +67,7 @@ export async function queueTrackingInitialization(input: {
     title: input.title,
     season: input.season,
     workflowRun: {
-      ...(input.allowedStorageIds ? { allowedStorageIds: input.allowedStorageIds } : {}),
+      ...acquisitionConstraints(input),
       id: workflowRunId,
       kind: "type2_init",
       status: "queued",
@@ -297,7 +298,7 @@ export async function queueMovieAcquisition(input: {
     title: input.title,
     season,
     workflowRun: {
-      ...(input.allowedStorageIds ? { allowedStorageIds: input.allowedStorageIds } : {}),
+      ...acquisitionConstraints(input),
       id: workflowRunId,
       kind: "movie_init",
       status: "queued",

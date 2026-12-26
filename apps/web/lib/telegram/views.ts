@@ -1,13 +1,8 @@
+import { displayName } from "../share-text";
 import type { ConnectedStorage, PersistedWorkflowRunSnapshot, WorkflowStatus } from "@media-track/workflow";
 import { BOT_DRIVES, isBotDrive, type BotDrive } from "./commands";
 
 export type Drive = Pick<ConnectedStorage, "id" | "label" | "status"> & { provider: BotDrive; capacity?: string };
-
-export function displayName(value: string): string {
-  return value.replace(/https?:\/\/\S+/gi, "")
-    .replace(/(?:提取码|访问码|密码|passcode|password|cookie|token)\s*[:：=]?\s*\S+/gi, "")
-    .replace(/[\r\n\t\u202a-\u202e\u2066-\u2069]/g, " ").trim().slice(0, 90) || "未命名";
-}
 
 export function driveName(drive: Pick<Drive, "provider" | "label">): string {
   const brand = BOT_DRIVES[drive.provider];

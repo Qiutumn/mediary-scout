@@ -8,7 +8,7 @@
 {"url":"https://pan.quark.cn/s/…","password":"可选提取码","query":"星际穿越","type":"movie","tmdbId":157336,"storageId":"可选 cs_…"}
 ```
 
-只必填 `url`，支持含提取码的完整分享文本，一次一个链接。`query/type/tmdbId/season/storageId/password` 可选。指定 `tmdbId` 时 `type` 必填；剧集默认第 1 季，若分享文件名明确标记季则采用该季；检测到多季会要求指定。多作品合集必须先选作品。网盘必须与分享品牌一致；仅使用选定账号，空间不足时不会换盘。此入口不支持跨品牌转存、光鸭和 UC 分享。
+只必填 `url`，支持含提取码的完整分享文本，一次一个链接。`query/type/tmdbId/year/season/storageId/password` 可选。指定 `tmdbId` 时 `type` 必填；剧集默认第 1 季，若分享文件名明确标记季则采用该季；检测到多季会要求指定。多作品合集必须先选作品。同名作品可用 `year` 限定年份。网盘必须与分享品牌一致；仅使用选定账号，空间不足时不会换盘。此入口不支持跨品牌转存、光鸭和 UC 分享。
 
 202：`{status:"queued",workflowRunId,workflowStatus:"queued",title,storageId}`。
 

@@ -1,5 +1,5 @@
 import { BOT_COMMANDS, type TelegramRuntime } from "./telegram/commands";
-import { BotState, TelegramDialog, type Reply, type UserInput } from "./telegram/dialog";
+import { BotState, TelegramDialog, type DialogStep, type Reply, type UserInput } from "./telegram/dialog";
 import {
   TelegramApiError, TelegramDeliveryUncertain, telegramConfiguration, telegramTransport,
   type TelegramRouting, type TelegramUpdate,
@@ -11,7 +11,7 @@ export { TelegramDeliveryUncertain, telegramConfiguration, telegramTransport, ty
 interface Recipient { chatId: number; userId?: number }
 interface Delivery { delivered?: boolean; deliveryUncertain?: string; deliveryRejected?: number }
 interface Subscription extends Recipient, Delivery { id: string }
-interface Receipt extends Recipient, Delivery { updateId: number; result: Reply; subscribed?: boolean }
+interface Receipt extends Recipient, Delivery { updateId: number; result: DialogStep; subscribed?: boolean }
 
 function safeError(error: unknown) {
   return error instanceof TelegramApiError ? error.message : "请检查服务连接";
@@ -34,8 +34,8 @@ export class TelegramBot {
     this.dialog = new TelegramDialog(runtime, this.state);
   }
 
-  private accepts({ chatId, userId = chatId }: Recipient): boolean {
-    return this.allowed.has(userId) &&
+  private accepts(chatId: number, userId: number): boolean {
+    return Number.isSafeInteger(userId) && userId > 0 && this.allowed.has(userId) &&
       (this.routing.mode === "gateway" ? this.routing.chatIds.has(chatId) : chatId === userId);
   }
 
@@ -68,7 +68,7 @@ export class TelegramBot {
     if (!message?.chat || message.sender_chat || !sender || sender.is_bot) return;
     const { id: chatId, type } = message.chat;
     const userId = sender.id;
-    if (!this.accepts({ chatId, userId })) return;
+    if (!this.accepts(chatId, userId)) return;
     if (this.routing.mode === "gateway" ? !["group", "supergroup"].includes(type) : type !== "private") return;
     let input: UserInput;
     if (callback) {
@@ -82,14 +82,20 @@ export class TelegramBot {
       input = { text };
     }
 
+    const session = this.routing.mode === "gateway" ? `${chatId}_${userId}` : String(chatId);
     let receipt = await this.state.read<Receipt | null>("receipt", null);
     if (receipt?.updateId !== update.update_id) {
-      const session = this.routing.mode === "gateway" ? `${chatId}_${userId}` : String(chatId);
       const result = await this.dialog.respond(session, input);
       receipt = { updateId: update.update_id, chatId, userId, result };
       await this.state.write("receipt", receipt);
     }
     if (receipt.chatId !== chatId || (receipt.userId ?? chatId) !== userId) return;
+    if (receipt.result.pending !== undefined) {
+      await this.dialog.apply(session, receipt.result);
+      // Only the pending session needs to retain share credentials after commit.
+      delete receipt.result.pending;
+      await this.state.write("receipt", receipt);
+    }
     const id = receipt.result.workflowRunId;
     if (id && !receipt.result.terminal && !receipt.subscribed) {
       const jobs = await this.state.read<Subscription[]>("jobs", []);
@@ -110,7 +116,7 @@ export class TelegramBot {
     const jobs = await this.state.read<Subscription[]>("jobs", []);
     const pending = new Set(jobs);
     for (const job of jobs) {
-      if (!this.accepts(job)) pending.delete(job);
+      if (!this.accepts(job.chatId, job.userId ?? job.chatId)) pending.delete(job);
       else if (job.deliveryUncertain || job.deliveryRejected) continue;
       else {
         try {
