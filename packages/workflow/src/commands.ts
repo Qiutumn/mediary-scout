@@ -44,6 +44,7 @@ export async function queueTrackingInitialization(input: {
   accountId?: string;
   /** Owning connected storage (tree model). Omitted → null (single-drive). */
   connectedStorageId?: string | null;
+  allowedStorageIds?: readonly string[];
   createWorkflowRunId?: () => string;
   now?: () => string;
   staleActiveRunTimeoutMs?: number;
@@ -65,6 +66,7 @@ export async function queueTrackingInitialization(input: {
     title: input.title,
     season: input.season,
     workflowRun: {
+      ...(input.allowedStorageIds ? { allowedStorageIds: input.allowedStorageIds } : {}),
       id: workflowRunId,
       kind: "type2_init",
       status: "queued",
@@ -274,6 +276,7 @@ export async function queueMovieAcquisition(input: {
   accountId?: string;
   /** Owning connected storage (tree model). Omitted → null (single-drive). */
   connectedStorageId?: string | null;
+  allowedStorageIds?: readonly string[];
   createWorkflowRunId?: () => string;
   now?: () => string;
   staleActiveRunTimeoutMs?: number;
@@ -294,6 +297,7 @@ export async function queueMovieAcquisition(input: {
     title: input.title,
     season,
     workflowRun: {
+      ...(input.allowedStorageIds ? { allowedStorageIds: input.allowedStorageIds } : {}),
       id: workflowRunId,
       kind: "movie_init",
       status: "queued",

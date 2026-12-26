@@ -785,6 +785,7 @@ async function persistSingleSeason(input: {
     title: input.title,
     season: seasonResult.season,
     workflowRun: {
+      ...(input.workflowRun.allowedStorageIds ? { allowedStorageIds: input.workflowRun.allowedStorageIds } : {}),
       ...(input.workflowRun.suppliedShare ? { suppliedShare: input.workflowRun.suppliedShare } : {}),
       id: input.workflowRun.id,
       kind: input.kind,
@@ -1767,6 +1768,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     season: result.season,
     workflowRun: {
       ...run,
+      ...(input.workflowRun.allowedStorageIds ? { allowedStorageIds: input.workflowRun.allowedStorageIds } : {}),
       ...(input.workflowRun.suppliedShare ? { suppliedShare: input.workflowRun.suppliedShare } : {}),
       id: input.workflowRun.id,
       kind: input.userRequest ? "replace_request" : "movie_init",

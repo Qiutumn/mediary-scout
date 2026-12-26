@@ -882,6 +882,7 @@ export async function queueCandidateTracking(
   candidateId: string,
   connectedStorageId?: string | null,
   trustedAccountId?: string,
+  allowedStorageIds?: readonly string[],
 ): Promise<CandidateTrackingRequestResult> {
   let accountId: string;
   try {
@@ -893,7 +894,7 @@ export async function queueCandidateTracking(
     };
   }
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
-  if (workspace.unknown) {
+  if (workspace.unknown || (allowedStorageIds && (!workspace.id || !allowedStorageIds.includes(workspace.id)))) {
     return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
   }
   if (workspace.frozen) {
@@ -911,6 +912,7 @@ export async function queueCandidateTracking(
       repository: getWorkflowRepository(),
       accountId,
       connectedStorageId: workspace.id,
+      ...(allowedStorageIds ? { allowedStorageIds } : {}),
     });
     return {
       status: request.status === "queued" ? "queued" : request.status,
@@ -934,6 +936,7 @@ export async function queueCandidateTracking(
     repository: getWorkflowRepository(),
     accountId,
     connectedStorageId: workspace.id,
+    ...(allowedStorageIds ? { allowedStorageIds } : {}),
   });
   const status = request.status === "completed" ? "queued" : request.status;
 
@@ -995,7 +998,7 @@ export async function runStartupMigrations(): Promise<void> {
  * PanSou) for v1 — per-account LLM/Prowlarr is a later refinement.
  */
 export function buildAccountContextResolver(): ResolveAccountWorkerContext {
-  return async (accountId: string, connectedStorageId?: string | null) => {
+  return async (accountId, connectedStorageId, allowedStorageIds) => {
     // Per-account settings (account_settings → global → env) drive the agent
     // model, resource providers, language and quality — so each user's
     // acquisition searches with THEIR config (operator's global/env is the
@@ -1003,11 +1006,16 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
     // landing CIDs are resolved per (account, storage) so the run lands on the
     // specific drive it was queued onto.
     const scoped = getAccountScopedSettings(accountId);
-    const parents = await getWorkerStorageParents(accountId, connectedStorageId);
+    // Limit both the search sources and the executors before constructing them.
+    // A scoped request must not silently use a sibling drive or the env cookie.
+    const drives = await resolveAccountActiveDrives(accountId, allowedStorageIds);
+    const primary = allowedStorageIds ? drives.find(d => d.storageId === connectedStorageId) : undefined;
+    if (allowedStorageIds && !primary) throw new Error("指定网盘不可用，请检查网盘连接后重试。");
+    const parents = primary?.parents ?? await getWorkerStorageParents(accountId, connectedStorageId);
     const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(scoped);
     // The run's drive brand selects its resource sources (quark→PanSou quark-only;
     // 115→PanSou+Prowlarr). null when no drive resolves → default 115 fallback.
-    const driveProvider =
+    const driveProvider = primary?.provider ??
       (await getAccountStorageCredentials(accountId, connectedStorageId))?.provider ?? "pan115";
     const assrtToken = await getAssrtToken(scoped);
     // Web reference (alternate titles, fan-season ↔ episode mapping) follows THIS
@@ -1024,11 +1032,10 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
       console.log(`[memory] agent_memory_enabled read failed (defaulting on): ${error instanceof Error ? error.message : String(error)}`);
       return true;
     });
-    const drives = await resolveAccountActiveDrives(accountId);
     const activeProviders =
       drives.length > 0 ? drives.map((d) => d.provider) : [driveProvider];
     return {
-      storage: await getWorkerStorageExecutor(accountId, connectedStorageId),
+      storage: primary?.storage ?? await getWorkerStorageExecutor(accountId, connectedStorageId),
       resourceProvider: await getWorkerResourceProvider(scoped, activeProviders, accountId),
       storageProvider: driveProvider,
       model,
@@ -1089,6 +1096,7 @@ export async function setAccountDriveOrder(
  */
 export async function resolveAccountActiveDrives(
   accountId: string = DEFAULT_ACCOUNT_ID,
+  allowedStorageIds?: readonly string[],
 ): Promise<AcquisitionDriveContext[]> {
   const adapter = process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake";
   if (adapter !== "115") {
@@ -1097,7 +1105,8 @@ export async function resolveAccountActiveDrives(
   try {
     const repo = getWorkflowRepository();
     const rows = (await repo.listConnectedStorages(accountId)).filter(
-      (row) => row.status === "active" && isRegisteredStorageProvider(row.provider),
+      (row) => row.status === "active" && isRegisteredStorageProvider(row.provider)
+        && (!allowedStorageIds || allowedStorageIds.includes(row.id)),
     );
     if (rows.length === 0) {
       return [];
@@ -1107,7 +1116,7 @@ export async function resolveAccountActiveDrives(
     const resolved = await Promise.all(
       sorted.map(async (row): Promise<AcquisitionDriveContext | null> => {
         try {
-          const creds = await getAccountStorageCredentials(accountId, row.id);
+          const creds = await getAccountStorageCredentials(accountId, row.id, { strictId: true });
           if (!creds || creds.status !== "active") {
             return null;
           }
@@ -1119,7 +1128,7 @@ export async function resolveAccountActiveDrives(
             return null;
           }
           const [storage, space] = await Promise.all([
-            getWorkerStorageExecutor(accountId, row.id),
+            getWorkerStorageExecutor(accountId, row.id, creds),
             resolveCachedDriveSpace(accountId, row.id, "active"),
           ]);
           const brandLabel = getStorageBrand(creds.provider).label;
@@ -3230,12 +3239,13 @@ function createUnconfiguredStorageExecutor(): StorageExecutor {
 async function getWorkerStorageExecutor(
   accountId: string = DEFAULT_ACCOUNT_ID,
   connectedStorageId?: string | null,
+  resolvedCredentials?: AccountStorageCredentials,
 ): Promise<StorageExecutor> {
   const adapter = process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake";
   // "115" is the legacy name for "real storage mode"; the actual brand now comes
   // from the resolved drive's provider, so a quark drive works under the same gate.
   if (adapter === "115") {
-    const creds = await getAccountStorageCredentials(accountId, connectedStorageId);
+    const creds = resolvedCredentials ?? await getAccountStorageCredentials(accountId, connectedStorageId);
     if (creds) {
       // Scope writes to THIS drive's own provisioned dirs — not the global env CIDs
       // (which belong to the default account's drive). Dispatch by the drive's

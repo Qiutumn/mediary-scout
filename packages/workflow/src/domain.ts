@@ -119,14 +119,10 @@ export interface WorkflowRunProgress {
   needed?: number;
 }
 
-export interface WorkflowRun {
-  suppliedShare?: import("./share-source.js").SuppliedShare;
-  id: string;
+export interface WorkflowRun extends WorkflowRunMetadata {
   kind: WorkflowKind;
   status: WorkflowStatus;
   trackedSeasonId: string;
-  startedAt: string;
-  finishedAt: string | null;
   auditEvents: AuditEvent[];
   progress?: WorkflowRunProgress;
   /** Count of automatic retries already performed for a transient failure.
@@ -513,6 +509,8 @@ export interface PackageTreeFile {
 
 /** Identity + lifecycle timestamps a runner threads through a persisted workflow run. */
 export interface WorkflowRunMetadata {
+  /** Explicit acquisition destinations captured at enqueue time. Missing = account defaults. */
+  allowedStorageIds?: readonly string[];
   suppliedShare?: import("./share-source.js").SuppliedShare;
   id: string;
   startedAt: string;

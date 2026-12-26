@@ -20,8 +20,27 @@ export const shareImportSchema = z.object({
 }).strict().refine(x => !x.tmdbId || x.type, { message: "指定 tmdbId 时必须同时指定 type（movie/tv）" });
 export type ShareImportInput = z.infer<typeof shareImportSchema>;
 
+interface ImportDetails {
+  storages?: Pick<ConnectedStorage, "id" | "provider" | "label">[];
+  titles?: string[];
+  seasons?: number[];
+  candidates?: ReturnType<typeof candidateSummary>[];
+  workflowRunId?: string | null;
+}
+
 export class ImportRequestError extends Error {
-  constructor(public readonly status: number, message: string, public readonly details: Record<string, unknown> = {}) { super(message); }
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly details: ImportDetails = {},
+    // Preserve inferred choices across a multi-step conversation without
+    // exposing internal resume data in the existing agent API response.
+    public readonly resume?: {
+      storageId: string;
+      season?: number | undefined;
+      hints?: ReturnType<typeof mediaHintFromName>[];
+    },
+  ) { super(message); }
 }
 
 export async function previewShareNames(share: SuppliedShare, drive: ConnectedStorage): Promise<string[]> {
@@ -80,11 +99,11 @@ export async function importShareUnlocked(raw: unknown, accountId: string, overr
     catch { throw new ImportRequestError(422, "无法读取分享内容，请检查链接、提取码和网盘登录状态，或补充 query / tmdbId 与 type。"); }
     const hints = names.map(mediaHintFromName).filter(h => h.query);
     const unique = [...new Set(hints.map(h => h.query))];
-    if (unique.length !== 1) throw new ImportRequestError(409, "分享中无法确定唯一作品，请补充 query 或 tmdbId 与 type。", { titles: unique.slice(0, 10) });
+    if (unique.length !== 1) throw new ImportRequestError(409, "分享中无法确定唯一作品，请补充 query 或 tmdbId 与 type。", { titles: unique.slice(0, 10) }, { storageId: drive.id, hints });
     query = unique[0]!;
     year = hints[0]?.year;
     const seasons = [...new Set(hints.flatMap(h => h.season ? [h.season] : []))];
-    if (!season && seasons.length > 1) throw new ImportRequestError(409, "分享包含多季，请通过 season 指定本次整理的季。", { seasons });
+    if (!season && seasons.length > 1) throw new ImportRequestError(409, "分享包含多季，请通过 season 指定本次整理的季。", { seasons }, { storageId: drive.id });
     season ??= seasons[0];
   }
   const accesses = await (overrides?.accesses ?? getTmdbAccesses)(getAccountScopedSettings(accountId));
@@ -96,7 +115,7 @@ export async function importShareUnlocked(raw: unknown, accountId: string, overr
     if (!candidates.length) throw new ImportRequestError(404, "未找到匹配的影视信息，请补充准确片名或 tmdbId。", { candidates: [] });
     const normalize = (s: string) => s.toLocaleLowerCase().replace(/[\s\p{P}]/gu, "");
     const exact = candidates.filter(c => [c.title, c.originalTitle ?? ""].some(t => normalize(t) === normalize(query!)));
-    if (exact.length !== 1) throw new ImportRequestError(409, "请确认影视作品，再带 tmdbId 与 type 重发。", { candidates: candidates.slice(0, 5).map(candidateSummary) });
+    if (exact.length !== 1) throw new ImportRequestError(409, "请确认影视作品，再带 tmdbId 与 type 重发。", { candidates: candidates.slice(0, 5).map(candidateSummary) }, { storageId: drive.id, season });
     tmdbId = exact[0]!.tmdbId;
     type = exact[0]!.mediaType;
   }
@@ -119,7 +138,7 @@ export async function importShareUnlocked(raw: unknown, accountId: string, overr
     episodes, resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [], blockIfTitleHasActiveRun: true,
   });
   if (reservation.status !== "reserved") throw new ImportRequestError(409, "该作品已有任务运行，请完成后重试。", { workflowRunId: reservation.status === "already_active" ? reservation.snapshot.workflowRun.id : null });
-  return { status: "queued", workflowRunId, workflowStatus: "queued", title: target.title.title, storageId: drive.id };
+  return { status: "queued", workflowRunId, workflowStatus: "queued" as const, title: target.title.title, storageId: drive.id };
 }
 
 function candidateSummary(c: MediaSearchCandidate) { return { tmdbId: c.tmdbId, type: c.mediaType, title: c.title, year: c.year }; }

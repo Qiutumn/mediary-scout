@@ -105,6 +105,7 @@ export async function resolveWorkerDeps(
     resourceProvider: ResourceProvider;
     model: LanguageModel;
   },
+  allowedStorageIds?: readonly string[],
 ): Promise<{
   storage: StorageExecutor;
   resourceProvider: ResourceProvider;
@@ -123,7 +124,20 @@ export async function resolveWorkerDeps(
   moviesParentDirectoryId: string | undefined;
   drives: AcquisitionDriveContext[] | undefined;
 }> {
-  const ctx = resolve ? await resolve(accountId, connectedStorageId) : {};
+  const ctx = resolve ? { ...await resolve(accountId, connectedStorageId, allowedStorageIds) } : {};
+  let drives = ctx.drives ?? base.drives;
+  // Apply the constraint again here for resolvers that ignore the third argument.
+  // Never fall back to the global executor if the selected drive was disconnected.
+  if (allowedStorageIds) {
+    drives = (resolve ? ctx.drives : base.drives)?.filter(d => allowedStorageIds.includes(d.storageId));
+    const primary = drives?.find(d => d.storageId === connectedStorageId);
+    if (!primary) throw new Error("指定网盘不可用，请检查网盘连接后重试。");
+    ctx.storage = primary.storage;
+    ctx.storageProvider = primary.provider;
+    ctx.storageParentDirectoryId = primary.parents.tv;
+    ctx.animeStorageParentDirectoryId = primary.parents.anime;
+    ctx.moviesParentDirectoryId = primary.parents.movies;
+  }
   return {
     storage: ctx.storage ?? base.storage,
     resourceProvider: ctx.resourceProvider ?? base.resourceProvider,
@@ -155,7 +169,7 @@ export async function resolveWorkerDeps(
       ctx.animeStorageParentDirectoryId ?? base.animeStorageParentDirectoryId,
     moviesParentDirectoryId:
       ctx.moviesParentDirectoryId ?? base.moviesParentDirectoryId,
-    drives: ctx.drives ?? base.drives,
+    drives,
   };
 }
 
@@ -239,6 +253,7 @@ export interface AccountWorkerContext {
 export type ResolveAccountWorkerContext = (
   accountId: string,
   connectedStorageId?: string | null,
+  allowedStorageIds?: readonly string[],
 ) => Promise<AccountWorkerContext>;
 
 export type QueuedType2WorkerResult =
@@ -525,6 +540,7 @@ export async function runQueuedType2Workflow(input: {
       claimed.accountId,
       claimed.connectedStorageId,
       input,
+      claimed.workflowRun.allowedStorageIds,
     );
     resolvedLlmConfig = deps.llmConfig;
     pinSuppliedShare(deps, claimed);
@@ -574,6 +590,7 @@ export async function runQueuedType2Workflow(input: {
       // finishedAt is stamped post-run inside the persist step (see runner-v2),
       // so it reflects actual completion, not the claim time.
       workflowRun: {
+        ...(claimed.workflowRun.allowedStorageIds ? { allowedStorageIds: claimed.workflowRun.allowedStorageIds } : {}),
         ...(claimed.workflowRun.suppliedShare ? { suppliedShare: claimed.workflowRun.suppliedShare } : {}),
         id: claimed.workflowRun.id,
         startedAt: claimed.workflowRun.startedAt,
@@ -1335,6 +1352,7 @@ export async function runQueuedMovieAcquisition(input: {
       claimed.accountId,
       claimed.connectedStorageId,
       input,
+      claimed.workflowRun.allowedStorageIds,
     );
     resolvedLlmConfig = deps.llmConfig;
     pinSuppliedShare(deps, claimed);
@@ -1375,6 +1393,7 @@ export async function runQueuedMovieAcquisition(input: {
           : { titleResearch: deps.titleResearch }),
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
       workflowRun: {
+        ...(claimed.workflowRun.allowedStorageIds ? { allowedStorageIds: claimed.workflowRun.allowedStorageIds } : {}),
         ...(claimed.workflowRun.suppliedShare ? { suppliedShare: claimed.workflowRun.suppliedShare } : {}),
         id: claimed.workflowRun.id,
         startedAt: claimed.workflowRun.startedAt,

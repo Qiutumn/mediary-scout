@@ -142,3 +142,162 @@ describe("Telegram gateway topics", () => {
     expect(telegramConfiguration({ ...env, TELEGRAM_API_ROOT: "http://user:secret@localhost" })).toBeNull();
   });
 });
+describe("Telegram inline choices", () => {
+  const chat = -7000000000042;
+  function fixture() {
+    const { runtime, call, values } = setup();
+    const create = () => new TelegramBot(runtime, new Set([123, 456]), call, "gateway-token",
+      { mode: "gateway", chatIds: new Set([chat, chat - 1]) });
+    const send = (text: string, id = 1): TelegramUpdate => ({
+      update_id: id,
+      message: { message_id: id, text, from: { id: 123 }, chat: { id: chat, type: "supergroup" } },
+    });
+    const press = (data: string, id: number, user = 123, topic = chat): TelegramUpdate => ({
+      update_id: id,
+      callback_query: {
+        id: `ack${id}`, data, from: { id: user },
+        message: { message_id: id - 1, from: { is_bot: true, id: 88 }, chat: { id: topic, type: "supergroup" } },
+      },
+    });
+    function button(label: string): string {
+      const reply = call.mock.calls.filter(([m]) => m === "sendMessage").at(-1)![1];
+      return reply.reply_markup.inline_keyboard.flat().find((b: { text: string }) => b.text === label).callback_data;
+    }
+    return { runtime, call, values, create, bot: create(), send, press, button };
+  }
+
+  it("acknowledges choices and isolates old, foreign, forged and replayed buttons", async () => {
+    const f = fixture();
+    const choice = { text: "请选择", candidates: [{ title: "作品", type: "tv" as const, tmdbId: 42 }] };
+    vi.mocked(f.runtime.acquire).mockResolvedValueOnce(choice).mockResolvedValueOnce(choice);
+    await f.bot.handle(f.send("作品"));
+    const stale = f.button("1");
+    await f.bot.handle(f.send("作品", 2));
+    const current = f.button("1");
+    expect(current).not.toBe(stale);
+    expect(Buffer.byteLength(current)).toBeLessThanOrEqual(64);
+    const restarted = f.create();
+    await restarted.handle(f.press(stale, 3));
+    await restarted.handle(f.press(current, 4, 456));
+    await restarted.handle(f.press(current, 5, 123, chat - 1));
+    await restarted.handle(f.press("ms:/get 随便", 6));
+    expect(f.runtime.acquire).toHaveBeenCalledTimes(2);
+    await restarted.handle(f.press(current, 7));
+    expect(f.call).toHaveBeenCalledWith("answerCallbackQuery", { callback_query_id: "ack7" });
+    expect(f.runtime.acquire).toHaveBeenLastCalledWith({ query: "作品", preview: true, type: "tv", tmdbId: 42 });
+    await restarted.handle(f.press(current, 7));
+    await restarted.handle(f.press(current, 8));
+    expect(f.runtime.acquire).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects missing identity, bot clicks, foreign topics and nonmembers before acknowledging", async () => {
+    const f = fixture();
+    const anonymous = f.press("ms:drives", 1); delete anonymous.callback_query!.from;
+    const channel = f.press("ms:drives", 2); channel.callback_query!.message!.sender_chat = { id: chat };
+    const robot = f.press("ms:drives", 3); robot.callback_query!.from!.is_bot = true;
+    for (const update of [anonymous, channel, robot, f.press("ms:drives", 4, 789), f.press("ms:drives", 5, 123, chat - 2)]) {
+      await f.bot.handle(update);
+    }
+    expect(f.runtime.drives).not.toHaveBeenCalled();
+    expect(f.call).not.toHaveBeenCalled();
+    f.call.mockRejectedValueOnce(new Error("expired acknowledgement"));
+    await f.bot.handle(f.press("ms:drives", 6));
+    expect(f.runtime.drives).toHaveBeenCalledOnce();
+  });
+
+  it("keeps codes and storage IDs off the wire, paginates options and cancels without queuing", async () => {
+    const f = fixture();
+    vi.mocked(f.runtime.importShare).mockResolvedValueOnce({
+      text: "选盘", candidates: Array.from({ length: 6 }, (_, i) => ({
+        type: "storage", storageId: `private-${i}`, label: `夸克${i}`,
+      })),
+    });
+    await f.bot.handle(f.send("分享 https://pan.quark.cn/s/sensitive?pwd=abcd"));
+    await f.bot.handle(f.press(f.button("下一页"), 2));
+    const pick = f.button("6");
+    expect(JSON.stringify(f.call.mock.calls)).not.toMatch(/private-|sensitive|abcd/);
+    await f.bot.handle(f.press(f.button("取消选择"), 3));
+    await f.bot.handle(f.press(pick, 4));
+    await f.bot.handle(f.send("/choose 6", 5));
+    expect(f.runtime.importShare).toHaveBeenCalledOnce();
+    expect([...f.values.values()].join("")).not.toMatch(/private-|sensitive|abcd/);
+  });
+
+  it("expires a selection and does not revive it by sending a number", async () => {
+    const f = fixture();
+    vi.mocked(f.runtime.acquire).mockResolvedValueOnce({
+      text: "选择", candidates: [{ type: "movie", tmdbId: 89, title: "片名" }],
+    });
+    vi.useFakeTimers();
+    try {
+      await f.bot.handle(f.send("片名"));
+      const pick = f.button("1");
+      vi.advanceTimersByTime(31 * 60_000);
+      await f.bot.handle(f.press(pick, 2));
+      await f.bot.handle(f.send("1", 3));
+      expect(f.runtime.acquire).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("handles real getUpdates shapes and retries only the reply after a failed send", async () => {
+    const f = fixture();
+    vi.mocked(f.runtime.acquire).mockResolvedValueOnce({ text: "选择", candidates: [{ type: "movie", title: "片名", tmdbId: 7 }] });
+    await f.bot.handle(f.send("片名", 30));
+    const click = f.press(f.button("1"), 31);
+    let reject = true;
+    f.call.mockImplementation(async method => {
+      if (method === "getUpdates") return [click];
+      if (method === "sendMessage" && reject) { reject = false; throw new Error("offline"); }
+      return true;
+    });
+    await expect(f.bot.tick()).rejects.toThrow("offline");
+    await f.create().tick();
+    await f.create().tick();
+    expect(f.call).toHaveBeenCalledWith("getUpdates", { offset: 32, timeout: 25, allowed_updates: ["message", "callback_query"] });
+    expect(f.runtime.acquire).toHaveBeenCalledTimes(2);
+    expect(f.call.mock.calls.filter(([m]) => m === "sendMessage")).toHaveLength(3);
+  });
+
+  it("blocks unsupported, insecure and mixed shares before importing, without echoing their URLs", async () => {
+    const f = fixture();
+    for (const [i, text] of [
+      "https://123pan.com/s/abc", "https://cloud.189.cn/t/abc", "https://pan.quark.cn.example.org/s/abc",
+      "https://115.com/s/a | https://pan.quark.cn/s/b", "http://115.com/s/a", "/import not-a-link",
+      "pan.quark.cn/s/secret", "115.com/s/secret?pwd=abcd", "磁力 magnet:?xt=fake",
+      "/get 片名 | 夸克 | 115", "https://115.com/s/x | 密码：!@#",
+    ].entries()) await f.bot.handle(f.send(text, i + 1));
+    expect(f.runtime.importShare).not.toHaveBeenCalled();
+    expect(f.runtime.acquire).not.toHaveBeenCalled();
+    expect(JSON.stringify(f.call.mock.calls)).not.toMatch(/https?:|123pan|189\.cn|example\.org/);
+  });
+
+  it("separates pasted codes from title metadata even after a pipe", async () => {
+    const f = fixture();
+    await f.bot.handle(f.send("/import https://115cdn.com/s/private | 大长今 | 提取码：abcd | s2"));
+    expect(f.runtime.importShare).toHaveBeenCalledWith({
+      url: "https://115.com/s/private", password: "abcd", query: "大长今", type: "tv", season: 2,
+    });
+    expect(JSON.stringify(f.call.mock.calls)).not.toMatch(/abcd|private/);
+  });
+
+  it("leaves malformed gateway responses for review and never prints provider errors", async () => {
+    const transport = telegramTransport("secret", vi.fn().mockResolvedValueOnce(new Response("{}"))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, error_code: "secret", description: "secret" }), { status: 403 })),
+      { gateway: true });
+    await expect(transport("sendMessage", {})).rejects.toMatchObject({ requestId: "unknown" });
+    await expect(transport("sendMessage", {})).rejects.toThrow(/^Telegram API 失败 \(403\)$/);
+  });
+
+  it("keeps checking other recipients when one status query fails", async () => {
+    const f = fixture();
+    vi.mocked(f.runtime.importShare).mockResolvedValueOnce({ text: "a", workflowRunId: "one" })
+      .mockResolvedValueOnce({ text: "b", workflowRunId: "two" });
+    await f.bot.handle(f.send("https://115.com/s/a"));
+    await f.bot.handle(f.send("https://115.com/s/b", 2));
+    vi.mocked(f.runtime.status).mockRejectedValueOnce(new Error("private")).mockResolvedValueOnce({ text: "two done", terminal: true });
+    await f.bot.notifyCompleted();
+    expect(f.call).toHaveBeenLastCalledWith("sendMessage", expect.objectContaining({ text: "two done" }));
+    await f.create().notifyCompleted();
+    expect(vi.mocked(f.runtime.status).mock.calls).toEqual([["one"], ["two"], ["one"]]);
+  });
+});

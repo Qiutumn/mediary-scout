@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import {
   FakeResourceProvider,
@@ -218,5 +218,56 @@ describe("full chain: enqueue → worker drains → terminal → 获取中 relea
     expect(result).toMatchObject({ status: "ran", workflowStatus: "no_coverage" });
     // Even on no_coverage the run is terminal → the placeholder releases.
     expect(await repository.listActiveWorkflowRuns()).toHaveLength(0);
+  });
+});
+describe("scoped acquisitions survive a queue restart", () => {
+  it.each(["movie", "tv"] as const)("resolves only the selected drive for %s and refuses silent fallback", async type => {
+    for (const online of [true, false]) {
+      const repository = new InMemoryWorkflowRepository();
+      const primary = new FakeStorageExecutor();
+      const sibling = new FakeStorageExecutor();
+      const probe = vi.spyOn(sibling, "createDirectory");
+      const scope = {
+        repository, connectedStorageId: "chosen", allowedStorageIds: ["chosen"],
+        keyword: "show", now, createWorkflowRunId: () => "run_scoped",
+      };
+      if (type === "movie") {
+        await queueMovieAcquisition({ ...scope, title: movieTitle });
+        await seedMovieAlreadyPresent(primary);
+      } else {
+        await queueTrackingInitialization({
+          ...scope, title: { ...movieTitle, id: "tmdb_tv_100", type, tmdbId: 100 },
+          season: {
+            id: "tmdb_tv_100_s1", mediaTitleId: "tmdb_tv_100", seasonNumber: 1, status: "active",
+            qualityPreference: "4K", storageDirectoryId: "", totalEpisodes: 2, latestAiredEpisode: 1, latestAiredSource: "metadata",
+          },
+        });
+      }
+      await repository.claimNextQueuedWorkflowRun({ kind: type === "tv" ? "type2_init" : "movie_init", now: now() });
+      expect(await repository.requeueRunningWorkflowRuns()).toBe(1);
+
+      const parents = { movies: "movies_root", anime: "anime_root", tv: "tv_root" };
+      const resolveAccountContext = vi.fn(async () => ({
+        // A resolver ignoring the new argument must still never route to this sibling.
+        storage: sibling, storageProvider: "quark",
+        drives: [
+          { storageId: "sibling", provider: "quark", label: "Sibling", storage: sibling, space: null, parents },
+          { storageId: "chosen", provider: "pan115", label: "Selected", storage: primary, space: null, parents },
+        ].filter(d => online || d.storageId !== "chosen"),
+      }));
+      const deps = {
+        repository, resolveAccountContext, storage: sibling, resourceProvider: emptyProvider(), now,
+        moviesParentDirectoryId: "wrong", storageParentDirectoryId: "wrong",
+        model: type === "movie" ? inspectAndMarkMovieModel() : noCoverageModel(),
+      };
+      if (type === "movie") await runQueuedMovieAcquisition(deps);
+      else await runQueuedType2Workflow(deps);
+      expect(resolveAccountContext).toHaveBeenCalledWith("acct_default", "chosen", ["chosen"]);
+      expect(probe).not.toHaveBeenCalled();
+      expect((await repository.getWorkflowRunSnapshot("run_scoped"))?.workflowRun).toMatchObject({
+        status: online ? (type === "tv" ? "no_coverage" : "succeeded") : "failed",
+        allowedStorageIds: ["chosen"],
+      });
+    }
   });
 });
